@@ -6,6 +6,11 @@ export type Product = {
   category: string;
   size?: string | null;
   color?: string | null;
+  ncm?: string;
+  cfop?: string;
+  csosn?: string;
+  unit?: string;
+  origin?: string;
   price: number;
   cost: number;
   stock: number;
@@ -53,6 +58,11 @@ export type SalePayment = {
   sale_id: string;
   method: string;
   amount: number;
+  card_brand?: string | null;
+  installments?: number | null;
+  nsu?: string | null;
+  external_id?: string | null;
+  provider?: string | null;
   created_at: string;
 };
 
@@ -98,6 +108,71 @@ export type StoreSettings = {
   pix_key: string | null;
   receipt_footer: string;
   low_stock_threshold: number;
+};
+
+export type PrinterSettings = {
+  printerName: string;
+  paperWidth: 58 | 80;
+  directPrint: boolean;
+  autoOpenDrawer: boolean;
+  drawerPin: 0 | 1;
+  rawEscPosPrint: boolean;
+};
+
+export type FiscalSettings = {
+  enabled: boolean;
+  environment: 1 | 2;
+  uf: string;
+  cnpj: string;
+  ie: string;
+  legal_name: string;
+  trade_name: string;
+  crt: 1 | 2 | 3;
+  street: string;
+  street_number: string;
+  neighborhood: string;
+  city_name: string;
+  city_ibge: string;
+  zip_code: string;
+  phone: string;
+  serie: number;
+  next_number: number;
+  csc_id: string;
+  hasCscToken: boolean;
+  cert_path: string;
+  hasCertPassword: boolean;
+  cert_subject: string;
+  cert_valid_to: string;
+  allow_contingency: boolean;
+};
+
+export type FiscalDocument = {
+  id: string;
+  sale_id: string;
+  sale_number: number;
+  chave: string;
+  serie: number;
+  number: number;
+  environment: number;
+  tp_emis: number;
+  status: "authorized" | "contingency" | "rejected" | "cancelled";
+  c_stat: string | null;
+  x_motivo: string | null;
+  protocol: string | null;
+  qr_code_url: string | null;
+  cancel_protocol: string | null;
+  cancel_reason: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PaymentIntegrations = {
+  pix_provider: "static" | "mercadopago" | "asaas";
+  pix_sandbox: boolean;
+  hasPixToken: boolean;
+  tef_provider: "manual" | "mercadopago_point";
+  tef_device_id: string;
+  hasTefToken: boolean;
 };
 
 export type HeldSale = {

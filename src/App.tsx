@@ -4,19 +4,21 @@ import {
   Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined,
   CircleDollarSign, ClipboardList, CreditCard, LayoutDashboard, Package,
   Plus, Search, Settings, ShoppingCart, Store, Wallet, X, Check, LogOut,
-  Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus
+  Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
 import type {
-  AuditLogEntry, CashSession, Customer, HeldSale, Product,
-  Sale, SaleItem, SalePayment, StoreSettings, Supplier
+  AuditLogEntry, CashSession, Customer, FiscalDocument, FiscalSettings, HeldSale,
+  PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
+  StoreSettings, Supplier
 } from "./types";
 import {
   AuditLogModal, CancelSaleModal, CashMovementModal, CustomerModal,
   HeldSalesModal, HoldPromptModal, PayablePaymentsModal, PixQrModal,
-  PurchaseDetailModal, SaleDetailModal, SaleSuccessModal, StockAdjustModal,
-  SupplierModal, dateTime, money
+  PointOrderModal, PurchaseDetailModal, SaleDetailModal, SaleSuccessModal,
+  StockAdjustModal, SupplierModal, dateTime, money
 } from "./components/PosModals";
+import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigViews";
 
 type CartItem = { product: Product; quantity: number; discountAmount: number };
 
@@ -129,9 +131,33 @@ export default function App() {
   const [showProduct, setShowProduct] = useState(false);
   const [labelProduct, setLabelProduct] = useState<Product | null>(null);
   const [labelCopies, setLabelCopies] = useState("1");
-  const [printerSettings, setPrinterSettings] = useState({ printerName: "", paperWidth: 80 as 58 | 80, directPrint: false });
+  const [printerSettings, setPrinterSettings] = useState<PrinterSettings>({
+    printerName: "", paperWidth: 80, directPrint: false, autoOpenDrawer: false, drawerPin: 0, rawEscPosPrint: false
+  });
   const [availablePrinters, setAvailablePrinters] = useState<Array<{ name: string; displayName: string; isDefault: boolean; status: number }>>([]);
   const [printerBusy, setPrinterBusy] = useState(false);
+
+  const [fiscalSettings, setFiscalSettings] = useState<FiscalSettings>({
+    enabled: false, environment: 2, uf: "SP", cnpj: "", ie: "", legal_name: "", trade_name: "", crt: 1,
+    street: "", street_number: "", neighborhood: "", city_name: "", city_ibge: "", zip_code: "", phone: "",
+    serie: 1, next_number: 1, csc_id: "", hasCscToken: false, cert_path: "", hasCertPassword: false,
+    cert_subject: "", cert_valid_to: "", allow_contingency: true
+  });
+  const [fiscalSecrets, setFiscalSecrets] = useState({ csc_token: "", cert_password: "" });
+  const [fiscalBusy, setFiscalBusy] = useState(false);
+  const [fiscalDocuments, setFiscalDocuments] = useState<FiscalDocument[]>([]);
+
+  const [payIntegrations, setPayIntegrations] = useState<PaymentIntegrations>({
+    pix_provider: "static", pix_sandbox: false, hasPixToken: false, tef_provider: "manual", tef_device_id: "", hasTefToken: false
+  });
+  const [payTokens, setPayTokens] = useState({ pix_token: "", tef_token: "" });
+  const [payBusy, setPayBusy] = useState(false);
+
+  const [cardBrand, setCardBrand] = useState("");
+  const [cardInstallments, setCardInstallments] = useState("1");
+  const [cardNsu, setCardNsu] = useState("");
+  const [pointOrderModal, setPointOrderModal] = useState<{ orderId: string; amount: number; method: "Débito" | "Crédito" } | null>(null);
+
   const [showCash, setShowCash] = useState(false);
   const [cashAmount, setCashAmount] = useState("0");
 
@@ -146,8 +172,8 @@ export default function App() {
   const [payableHistoryData, setPayableHistoryData] = useState<{ target: any; payments: any[] } | null>(null);
   const [showHoldPrompt, setShowHoldPrompt] = useState(false);
   const [showHeldList, setShowHeldList] = useState(false);
-  const [pixQrModal, setPixQrModal] = useState<{ payload: string; svg: string; pixKey: string; amount: number } | null>(null);
-  const [saleSuccessModal, setSaleSuccessModal] = useState<{ id: string; number: number; total: number; changeAmount?: number } | null>(null);
+  const [pixQrModal, setPixQrModal] = useState<{ mode: "static" | "dynamic"; provider: string; chargeId?: string; payload: string; svg: string; pixKey?: string; amount: number } | null>(null);
+  const [saleSuccessModal, setSaleSuccessModal] = useState<{ id: string; number: number; total: number; changeAmount?: number; fiscalDoc?: FiscalDocument | null } | null>(null);
   const [auditLogsModal, setAuditLogsModal] = useState<AuditLogEntry[] | null>(null);
 
   const [salesSearch, setSalesSearch] = useState("");
@@ -162,13 +188,13 @@ export default function App() {
   const [purchaseBusy, setPurchaseBusy] = useState(false);
   const [purchaseError, setPurchaseError] = useState("");
 
-  const emptyProductForm = { name: "", sku: "", barcode: "", category: "Geral", size: "", color: "", price: "", cost: "", stock: "" };
+  const emptyProductForm = { name: "", sku: "", barcode: "", category: "Geral", size: "", color: "", ncm: "61091000", cfop: "5102", csosn: "102", unit: "UN", origin: "0", price: "", cost: "", stock: "" };
   const [productForm, setProductForm] = useState(emptyProductForm);
 
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
-    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, pu, pa] = await Promise.all([
+    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, pu, pa] = await Promise.all([
       window.smkon.listProducts(),
       admin ? window.smkon.listAllProducts() : window.smkon.listProducts(),
       window.smkon.listSales(),
@@ -181,6 +207,9 @@ export default function App() {
       window.smkon.listCashSessions(),
       window.smkon.listHeldSales(),
       window.smkon.getStoreSettings(),
+      window.smkon.getFiscalSettings(),
+      window.smkon.listFiscalDocuments(),
+      window.smkon.getPaymentIntegrations(),
       admin ? window.smkon.listPurchases() : Promise.resolve([]),
       admin ? window.smkon.listPayables() : Promise.resolve([])
     ]);
@@ -188,6 +217,7 @@ export default function App() {
     setCustomers(cu); setSuppliers(su); setMovements(mv);
     setCashSummary(cs); setCashMovements(cm); setCashSessions(css);
     setHeldSales(hs); setStoreSettings(ss);
+    setFiscalSettings(fs); setFiscalDocuments(fd); setPayIntegrations(pi);
     setStoreForm({
       store_name: ss.store_name || "SMKON",
       legal_name: ss.legal_name || "",
@@ -278,7 +308,7 @@ export default function App() {
     paymentTarget || showPurchaseForm || customerModal.open || supplierModal.open ||
     stockAdjustTarget || showCashMovementModal || cancelSaleTarget || saleDetailData ||
     purchaseDetailData || payableHistoryData || showHoldPrompt || showHeldList ||
-    pixQrModal || saleSuccessModal || auditLogsModal
+    pixQrModal || pointOrderModal || saleSuccessModal || auditLogsModal
   );
 
   // Global keyboard shortcuts for Frente de caixa
@@ -328,9 +358,61 @@ export default function App() {
     setPrinterBusy(true);
     try {
       const saved = await window.smkon.savePrinterSettings(printerSettings);
-      setPrinterSettings(saved); setNotice("Configuração da impressora salva neste computador.");
+      setPrinterSettings(saved); setNotice("Configuração da impressora e gaveta salva neste computador.");
     } catch (error) { setNotice(error instanceof Error ? error.message : "Não foi possível salvar a configuração."); }
     finally { setPrinterBusy(false); }
+  }
+
+  async function handleOpenCashDrawer(reason = "Abertura manual de gaveta") {
+    try {
+      const res = await window.smkon.openCashDrawer(reason);
+      setNotice(`Pulso de abertura enviado para ${res.printerName}.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Não foi possível abrir a gaveta.");
+    }
+  }
+
+  async function handleSelectFiscalCert() {
+    const res = await window.smkon.selectFiscalCertificate();
+    if (!res.canceled && res.filePath) {
+      setFiscalSettings({ ...fiscalSettings, cert_path: res.filePath });
+    }
+  }
+
+  async function handleTestFiscalCert() {
+    try {
+      const res = await window.smkon.testFiscalCertificate(fiscalSettings.cert_path, fiscalSecrets.cert_password);
+      setFiscalSettings({ ...fiscalSettings, cert_subject: res.subjectCN, cert_valid_to: res.validTo });
+      setNotice(`Certificado válido: ${res.subjectCN} (até ${new Date(res.validTo).toLocaleDateString("pt-BR")}).`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Falha ao validar certificado A1.");
+    }
+  }
+
+  async function saveFiscalConfiguration(e: FormEvent) {
+    e.preventDefault();
+    setFiscalBusy(true);
+    try {
+      const res = await window.smkon.saveFiscalSettings({ ...fiscalSettings, ...fiscalSecrets });
+      setFiscalSecrets({ csc_token: "", cert_password: "" });
+      await refresh();
+      setNotice(res.cert_subject ? `Configuração fiscal salva. Certificado: ${res.cert_subject}` : "Configuração fiscal salva com sucesso.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Falha ao salvar configuração fiscal.");
+    } finally { setFiscalBusy(false); }
+  }
+
+  async function savePaymentIntegrationsConfig(e: FormEvent) {
+    e.preventDefault();
+    setPayBusy(true);
+    try {
+      await window.smkon.savePaymentIntegrations({ ...payIntegrations, ...payTokens });
+      setPayTokens({ pix_token: "", tef_token: "" });
+      await refresh();
+      setNotice("Integrações de pagamento salvas com criptografia local.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Falha ao salvar integrações.");
+    } finally { setPayBusy(false); }
   }
 
   async function saveStoreConfiguration(e: FormEvent) {
@@ -502,29 +584,69 @@ export default function App() {
   async function showPixQr() {
     if (pixPaymentPortion <= 0) return;
     try {
-      const res = await window.smkon.generatePixQr(pixPaymentPortion, `SMKON${Date.now().toString().slice(-8)}`);
+      const res = await window.smkon.createDynamicPix(pixPaymentPortion, `Venda ${storeSettings?.store_name || "SMKON"}`, selectedCustomerId || undefined);
       if (!res.configured || !res.svg || !res.payload) {
-        setNotice("Cadastre a chave PIX da loja em Configurações para gerar QR Code.");
+        setNotice("Cadastre a chave PIX ou token API em Configurações para gerar QR Code.");
         return;
       }
-      setPixQrModal({ payload: res.payload, svg: res.svg, pixKey: res.pixKey || "", amount: pixPaymentPortion });
+      setPixQrModal({
+        mode: res.mode,
+        provider: res.provider,
+        chargeId: res.chargeId,
+        payload: res.payload,
+        svg: res.svg,
+        pixKey: res.pixKey,
+        amount: pixPaymentPortion
+      });
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Não foi possível gerar o QR Code PIX.");
     }
   }
 
-  async function checkout() {
+  async function startPointCheckout() {
+    if (!cash) { setNotice("Abra o caixa antes de registrar vendas."); setShowCash(true); return; }
+    const cardMethod = (payment === "Débito" || payment === "Crédito") ? payment : null;
+    if (!cardMethod || splitEnabled) {
+      setNotice("Selecione Débito ou Crédito (sem divisão) para enviar para a maquininha Point.");
+      return;
+    }
+    try {
+      const order = await window.smkon.createPointOrder(
+        cartTotal,
+        cardMethod,
+        cardMethod === "Crédito" ? Math.max(1, Number(cardInstallments) || 1) : 1,
+        `SMKON-${Date.now()}`
+      );
+      setPointOrderModal({ orderId: order.orderId, amount: cartTotal, method: cardMethod });
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Falha ao enviar cobrança para a maquininha Point.");
+    }
+  }
+
+  async function checkout(overrideMeta?: { externalId?: string; provider?: string; nsu?: string | null }) {
     if (!cash) { setNotice("Abra o caixa antes de registrar vendas."); setShowCash(true); return; }
     if (!cart.length) return;
     if (cashInsufficient) { setNotice("O valor recebido em dinheiro é menor que o valor cobrado em dinheiro."); return; }
     setBusy(true);
     try {
       const firstVal = Math.round((Number(firstAmount.replace(",", ".")) || 0) * 100) / 100;
+      const attachCardMeta = (m: string) => (m === "Débito" || m === "Crédito")
+        ? {
+            cardBrand: cardBrand || undefined,
+            installments: m === "Crédito" ? Math.max(1, Number(cardInstallments) || 1) : 1,
+            nsu: overrideMeta?.nsu || cardNsu || undefined,
+            externalId: overrideMeta?.externalId,
+            provider: overrideMeta?.provider
+          }
+        : (m === "PIX" && overrideMeta?.externalId ? { externalId: overrideMeta.externalId, provider: overrideMeta.provider } : {});
       const payments = cartTotal === 0
         ? []
         : splitEnabled
-          ? [{ method: payment, amount: firstVal }, { method: secondPayment, amount: Math.round((cartTotal - firstVal) * 100) / 100 }]
-          : [{ method: payment, amount: cartTotal }];
+          ? [
+              { method: payment, amount: firstVal, ...attachCardMeta(payment) },
+              { method: secondPayment, amount: Math.round((cartTotal - firstVal) * 100) / 100, ...attachCardMeta(secondPayment) }
+            ]
+          : [{ method: payment, amount: cartTotal, ...attachCardMeta(payment) }];
       const result = await window.smkon.createSale({
         items: cart.map((i) => ({ productId: i.product.id, quantity: i.quantity, unitPrice: i.product.price, discountAmount: i.discountAmount })),
         payments,
@@ -536,10 +658,26 @@ export default function App() {
       });
       setCart([]); setSplitEnabled(false); setFirstAmount(""); setCashReceivedInput("");
       setSaleDiscountInput(""); setSelectedCustomerId(""); setSaleNotes(""); setEditingCartItemId(null);
+      setCardBrand(""); setCardInstallments("1"); setCardNsu("");
+
+      let emittedDoc: FiscalDocument | null = null;
+      if (fiscalSettings.enabled) {
+        try {
+          emittedDoc = await window.smkon.emitNfce(result.id);
+        } catch (fiscalErr) {
+          setNotice(`Venda #${result.number} salva, mas NFC-e não emitida: ${fiscalErr instanceof Error ? fiscalErr.message : "erro fiscal"}`);
+        }
+      }
+
       await refresh();
-      setSaleSuccessModal(result);
-      try { await window.smkon.printReceipt(result.id); } catch (printError) {
-        setNotice(`Venda #${result.number} registrada. Impressão não concluída: ${printError instanceof Error ? printError.message : "erro de impressão"}`);
+      setSaleSuccessModal({ ...result, fiscalDoc: emittedDoc });
+
+      if (emittedDoc && (emittedDoc.status === "authorized" || emittedDoc.status === "contingency")) {
+        try { await window.smkon.printDanfe(emittedDoc.id); } catch { /* fallback handled by user */ }
+      } else {
+        try { await window.smkon.printReceipt(result.id); } catch (printError) {
+          setNotice(`Venda #${result.number} registrada. Impressão não concluída: ${printError instanceof Error ? printError.message : "erro de impressão"}`);
+        }
       }
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Não foi possível concluir a venda.");
@@ -599,8 +737,9 @@ export default function App() {
       await window.smkon.saveProduct({
         id: editingProductId || undefined, name: productForm.name, sku: productForm.sku,
         barcode: productForm.barcode, category: productForm.category, size: productForm.size,
-        color: productForm.color, price: Number(productForm.price),
-        cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0)
+        color: productForm.color, ncm: productForm.ncm, cfop: productForm.cfop,
+        csosn: productForm.csosn, unit: productForm.unit, origin: productForm.origin,
+        price: Number(productForm.price), cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0)
       });
       setShowProduct(false); setEditingProductId(null); setProductForm(emptyProductForm);
       await refresh(); setNotice("Produto salvo e operação auditada.");
@@ -612,8 +751,10 @@ export default function App() {
     setProductForm(product ? {
       name: product.name, sku: product.sku, barcode: product.barcode || "",
       category: product.category || "Geral", size: product.size || "",
-      color: product.color || "", price: String(product.price),
-      cost: String(product.cost), stock: String(product.stock)
+      color: product.color || "", ncm: product.ncm || "61091000",
+      cfop: product.cfop || "5102", csosn: product.csosn || "102",
+      unit: product.unit || "UN", origin: product.origin || "0",
+      price: String(product.price), cost: String(product.cost), stock: String(product.stock)
     } : emptyProductForm);
     setShowProduct(true);
   }
@@ -821,6 +962,7 @@ export default function App() {
     { name: "Fornecedores", icon: Package },
     { name: "Compras", icon: ClipboardList },
     { name: "Vendas", icon: ClipboardList },
+    { name: "Notas Fiscais", icon: FileCheck2 },
     { name: "Financeiro", icon: Wallet },
     { name: "Relatórios", icon: ChartNoAxesCombined },
     { name: "Operadores", icon: Settings },
@@ -866,7 +1008,7 @@ export default function App() {
     );
   }
 
-  const visibleNav = nav.filter((item) => authUser.role === "admin" || ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Financeiro"].includes(item.name));
+  const visibleNav = nav.filter((item) => authUser.role === "admin" || ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Notas Fiscais", "Financeiro"].includes(item.name));
   const filteredSales = sales.filter((s) => {
     if (salesStatusFilter !== "all" && s.status !== salesStatusFilter) return false;
     const term = salesSearch.trim().toLowerCase();
@@ -916,6 +1058,9 @@ export default function App() {
         <header className="topbar">
           <div><span className="eyebrow">OPERAÇÃO COMERCIAL</span><h1>{page}</h1></div>
           <div className="top-actions">
+            <button type="button" className="secondary" onClick={() => handleOpenCashDrawer("Abertura manual via barra superior")} title="Enviar pulso ESC/POS para abrir a gaveta de dinheiro">
+              <Wallet size={14} /> Abrir gaveta
+            </button>
             <div className="status"><span className={`online-dot ${cash ? "" : "offline-dot"}`} />{cash ? `Caixa aberto · ${money(cashSummary?.expected_amount ?? cash.opening_amount)}` : "Caixa fechado"}</div>
             <button className="icon-btn" title={authUser.role === "admin" ? "Trilha de auditoria" : "Histórico de vendas"} onClick={openActivityModal}><Activity size={18} /></button>
             <div className="avatar">{authUser.name.slice(0, 2).toUpperCase()}</div>
@@ -1183,8 +1328,50 @@ export default function App() {
 
                 {pixPaymentPortion > 0 && (
                   <button type="button" className="secondary pix-trigger" onClick={showPixQr}>
-                    <QrCode size={15} /> {storeSettings?.pix_key ? `Gerar QR Code PIX (${money(pixPaymentPortion)})` : "Configurar chave PIX para QR Code"}
+                    <QrCode size={15} /> {payIntegrations.pix_provider !== "static"
+                      ? `Cobrar PIX Dinâmico (${money(pixPaymentPortion)})`
+                      : storeSettings?.pix_key
+                        ? `Gerar QR Code PIX (${money(pixPaymentPortion)})`
+                        : "Configurar chave PIX para QR Code"}
                   </button>
+                )}
+
+                {(payment === "Débito" || payment === "Crédito" || (splitEnabled && (secondPayment === "Débito" || secondPayment === "Crédito"))) && cartTotal > 0 && (
+                  <div className="cash-tender-box">
+                    <div className="form-grid" style={{ gap: 7 }}>
+                      <label>Bandeira
+                        <select value={cardBrand} onChange={(e) => setCardBrand(e.target.value)}>
+                          <option value="">Opcional</option>
+                          <option value="Visa">Visa</option>
+                          <option value="Mastercard">Mastercard</option>
+                          <option value="Elo">Elo</option>
+                          <option value="Amex">Amex</option>
+                          <option value="Hipercard">Hipercard</option>
+                        </select>
+                      </label>
+                      {(payment === "Crédito" || (splitEnabled && secondPayment === "Crédito")) ? (
+                        <label>Parcelas
+                          <select value={cardInstallments} onChange={(e) => setCardInstallments(e.target.value)}>
+                            {Array.from({ length: 12 }, (_, i) => <option key={i + 1} value={String(i + 1)}>{i + 1}x</option>)}
+                          </select>
+                        </label>
+                      ) : (
+                        <label>NSU / Aut.
+                          <input value={cardNsu} onChange={(e) => setCardNsu(e.target.value)} placeholder="Opcional" />
+                        </label>
+                      )}
+                    </div>
+                    {(payment === "Crédito" || (splitEnabled && secondPayment === "Crédito")) && (
+                      <label>NSU / Código de autorização
+                        <input value={cardNsu} onChange={(e) => setCardNsu(e.target.value)} placeholder="Opcional (comprovante maquininha)" />
+                      </label>
+                    )}
+                    {payIntegrations.tef_provider === "mercadopago_point" && !splitEnabled && (payment === "Débito" || payment === "Crédito") && (
+                      <button type="button" className="secondary pix-trigger" style={{ marginTop: 2 }} onClick={startPointCheckout}>
+                        <CreditCard size={14} /> Enviar p/ Maquininha Point ({money(cartTotal)})
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 <div className="total-line">
@@ -1197,7 +1384,7 @@ export default function App() {
                 <button
                   className="primary checkout"
                   disabled={!cart.length || busy || cashInsufficient || (splitEnabled && (!(Number(firstAmount) > 0) || Number(firstAmount) >= cartTotal))}
-                  onClick={checkout}
+                  onClick={() => checkout()}
                 >
                   <CreditCard size={18} />{busy ? "Processando..." : "Finalizar venda (F4)"}
                 </button>
@@ -1513,40 +1700,43 @@ export default function App() {
           </section>
         )}
 
+        {page === "Notas Fiscais" && (
+          <FiscalDocumentsView
+            documents={fiscalDocuments}
+            fiscalSettings={fiscalSettings}
+            onRefresh={refresh}
+            onNotice={setNotice}
+          />
+        )}
+
         {page === "Configurações" && authUser.role === "admin" && (
-          <section className="content">
-            <div className="section-head">
-              <div><h2>Configurações do terminal e loja</h2><p>Personalize cabeçalho do cupom, chave PIX, estoque mínimo e impressora térmica.</p></div>
-              <button className="secondary" onClick={loadPrinterConfiguration} disabled={printerBusy}><RefreshCw size={16} /> Atualizar impressoras</button>
-            </div>
-
-            <form className="panel printer-settings-panel" onSubmit={saveStoreConfiguration}>
-              <div className="panel-head"><div><h3>Dados da loja, PIX e cupom</h3><p>Essas informações aparecem na barra lateral, no QR Code PIX e nos comprovantes impressos.</p></div></div>
-              <div className="printer-settings-body">
-                <label>Nome fantasia (exibido no cupom)<input required maxLength={80} value={storeForm.store_name} onChange={(e) => setStoreForm({ ...storeForm, store_name: e.target.value })} /></label>
-                <label>Razão social (opcional)<input maxLength={120} value={storeForm.legal_name} onChange={(e) => setStoreForm({ ...storeForm, legal_name: e.target.value })} /></label>
-                <label>CNPJ / CPF<input maxLength={30} value={storeForm.document} onChange={(e) => setStoreForm({ ...storeForm, document: e.target.value })} placeholder="00.000.000/0001-00" /></label>
-                <label>Telefone / WhatsApp<input maxLength={30} value={storeForm.phone} onChange={(e) => setStoreForm({ ...storeForm, phone: e.target.value })} placeholder="(11) 99999-9999" /></label>
-                <label>Endereço completo<input maxLength={160} value={storeForm.address} onChange={(e) => setStoreForm({ ...storeForm, address: e.target.value })} placeholder="Rua, número, bairro" /></label>
-                <label>Cidade (usada no QR Code PIX)<input required maxLength={60} value={storeForm.city} onChange={(e) => setStoreForm({ ...storeForm, city: e.target.value })} /></label>
-                <label>Chave PIX da loja (opcional)<input maxLength={77} value={storeForm.pix_key} onChange={(e) => setStoreForm({ ...storeForm, pix_key: e.target.value })} placeholder="CNPJ, e-mail, telefone (+55...) ou chave aleatória" /></label>
-                <label>Alerta de estoque mínimo (un.)<input type="number" min="0" max="1000" value={storeForm.low_stock_threshold} onChange={(e) => setStoreForm({ ...storeForm, low_stock_threshold: e.target.value })} /></label>
-                <label className="full-field">Mensagem do rodapé do cupom<input maxLength={220} value={storeForm.receipt_footer} onChange={(e) => setStoreForm({ ...storeForm, receipt_footer: e.target.value })} /></label>
-                <div className="printer-settings-actions"><button type="submit" className="primary" disabled={storeBusy}>{storeBusy ? "Salvando..." : "Salvar dados da loja"}</button></div>
-              </div>
-            </form>
-
-            <div className="panel printer-settings-panel">
-              <div className="panel-head"><div><h3>Impressora de comprovantes</h3><p>As preferências ficam salvas localmente neste terminal.</p></div></div>
-              <div className="printer-settings-body">
-                <label>Impressora disponível<select value={printerSettings.printerName} onChange={(e) => setPrinterSettings({ ...printerSettings, printerName: e.target.value })}><option value="">Impressora padrão do Windows</option>{availablePrinters.map((printer) => <option key={printer.name} value={printer.name}>{printer.displayName || printer.name}{printer.isDefault ? " · Padrão" : ""}</option>)}</select></label>
-                <label>Largura do papel<select value={printerSettings.paperWidth} onChange={(e) => setPrinterSettings({ ...printerSettings, paperWidth: Number(e.target.value) as 58 | 80 })}><option value={58}>58 mm</option><option value={80}>80 mm</option></select></label>
-                <div className="printer-toggle"><div><b>Impressão direta</b><p>Envia o comprovante diretamente à impressora, sem abrir a janela do Windows. Se falhar, o sistema abre a janela nativa como alternativa.</p></div><label className="switch-label"><input type="checkbox" checked={printerSettings.directPrint} onChange={(e) => setPrinterSettings({ ...printerSettings, directPrint: e.target.checked })} /> Ativar</label></div>
-                <div className="printer-settings-actions"><button className="primary" onClick={savePrinterConfiguration} disabled={printerBusy}>{printerBusy ? "Salvando..." : "Salvar configuração"}</button><span>{availablePrinters.length} impressora(s) detectada(s)</span></div>
-                {!availablePrinters.length && <div className="printer-empty">Nenhuma impressora foi detectada pelo Windows. Verifique se ela está instalada e ligada e atualize a lista.</div>}
-              </div>
-            </div>
-          </section>
+          <SettingsView
+            storeForm={storeForm}
+            setStoreForm={setStoreForm}
+            storeBusy={storeBusy}
+            onSaveStore={saveStoreConfiguration}
+            printerSettings={printerSettings}
+            setPrinterSettings={setPrinterSettings}
+            availablePrinters={availablePrinters}
+            printerBusy={printerBusy}
+            onSavePrinter={savePrinterConfiguration}
+            onRefreshPrinters={loadPrinterConfiguration}
+            onTestDrawer={() => handleOpenCashDrawer("Teste de gaveta nas Configurações")}
+            fiscalForm={fiscalSettings}
+            setFiscalForm={setFiscalSettings}
+            fiscalSecrets={fiscalSecrets}
+            setFiscalSecrets={setFiscalSecrets}
+            fiscalBusy={fiscalBusy}
+            onSelectCert={handleSelectFiscalCert}
+            onTestCert={handleTestFiscalCert}
+            onSaveFiscal={saveFiscalConfiguration}
+            payIntegrations={payIntegrations}
+            setPayIntegrations={setPayIntegrations}
+            payTokens={payTokens}
+            setPayTokens={setPayTokens}
+            payBusy={payBusy}
+            onSavePayIntegrations={savePaymentIntegrationsConfig}
+          />
         )}
 
         {page === "Operadores" && authUser.role === "admin" && (
@@ -1702,6 +1892,12 @@ export default function App() {
                         {s.status === "completed" && (
                           <>
                             <button className="table-action print-action" onClick={() => window.smkon.printReceipt(s.id).then(() => setNotice("Comprovante enviado para impressão.")).catch((e) => setNotice(e.message))}>Imprimir</button>
+                            {(() => {
+                              const fdoc = fiscalDocuments.find((d) => d.sale_id === s.id && (d.status === "authorized" || d.status === "contingency"));
+                              return fdoc
+                                ? <button className="table-action print-action" onClick={() => window.smkon.printDanfe(fdoc.id).then(() => setNotice("DANFE NFC-e enviado.")).catch((e) => setNotice(e.message))}>DANFE</button>
+                                : <button className="table-action print-action" onClick={async () => { try { const doc = await window.smkon.emitNfce(s.id); await refresh(); setNotice(doc.status === "authorized" ? `NFC-e #${doc.number} autorizada!` : `NFC-e #${doc.number}: ${doc.x_motivo}`); } catch (e) { setNotice(e instanceof Error ? e.message : "Erro ao emitir NFC-e."); } }}>NFC-e</button>;
+                            })()}
                             {authUser.role === "admin" && <button className="table-action" onClick={() => setCancelSaleTarget(s)}>Cancelar</button>}
                           </>
                         )}
@@ -1832,12 +2028,43 @@ export default function App() {
             await navigator.clipboard.writeText(pixQrModal.payload);
             setNotice("Código PIX Copia e Cola copiado!");
           }}
+          onDynamicApproved={(chargeId, provider) => {
+            setPixQrModal(null);
+            checkout({ externalId: chargeId, provider });
+          }}
+        />
+      )}
+
+      {pointOrderModal && (
+        <PointOrderModal
+          order={pointOrderModal}
+          amount={pointOrderModal.amount}
+          method={pointOrderModal.method}
+          onClose={() => setPointOrderModal(null)}
+          onApproved={(orderId, nsu) => {
+            setPointOrderModal(null);
+            checkout({ externalId: orderId, provider: "mercadopago_point", nsu });
+          }}
         />
       )}
 
       {saleSuccessModal && (
         <SaleSuccessModal
           result={saleSuccessModal}
+          fiscalDoc={saleSuccessModal.fiscalDoc}
+          fiscalBusy={fiscalBusy}
+          onEmitNfce={async () => {
+            setFiscalBusy(true);
+            try {
+              const doc = await window.smkon.emitNfce(saleSuccessModal.id);
+              await refresh();
+              setSaleSuccessModal({ ...saleSuccessModal, fiscalDoc: doc });
+              setNotice(doc.status === "authorized" ? `NFC-e #${doc.number} autorizada pela SEFAZ!` : `NFC-e #${doc.number}: ${doc.x_motivo}`);
+            } catch (e) {
+              setNotice(e instanceof Error ? e.message : "Erro ao emitir NFC-e.");
+            } finally { setFiscalBusy(false); }
+          }}
+          onPrintDanfe={(docId) => window.smkon.printDanfe(docId).catch((e) => setNotice(e.message))}
           onClose={() => { setSaleSuccessModal(null); searchInputRef.current?.focus(); }}
           onPrint={() => window.smkon.printReceipt(saleSuccessModal.id).catch((e) => setNotice(e.message))}
         />
@@ -1922,6 +2149,10 @@ export default function App() {
               <label>Preço de venda<input required type="number" min="0" step="0.01" value={productForm.price} onChange={(e) => setProductForm({ ...productForm, price: e.target.value })} /></label>
               <label>Custo<input type="number" min="0" step="0.01" value={productForm.cost} onChange={(e) => setProductForm({ ...productForm, cost: e.target.value })} /></label>
               <label>{editingProductId ? "Estoque atual (gerenciado em Estoque)" : "Estoque inicial"}<input disabled={!!editingProductId} type="number" min="0" step="1" value={productForm.stock} onChange={(e) => setProductForm({ ...productForm, stock: e.target.value })} /></label>
+              <label>NCM (8 dígitos · Fiscal)<input maxLength={8} value={productForm.ncm} onChange={(e) => setProductForm({ ...productForm, ncm: e.target.value.replace(/\D/g, "") })} placeholder="61091000" /></label>
+              <label>CFOP (4 dígitos · Fiscal)<input maxLength={4} value={productForm.cfop} onChange={(e) => setProductForm({ ...productForm, cfop: e.target.value.replace(/\D/g, "") })} placeholder="5102" /></label>
+              <label>CSOSN / CST<input maxLength={3} value={productForm.csosn} onChange={(e) => setProductForm({ ...productForm, csosn: e.target.value.replace(/\D/g, "") })} placeholder="102" /></label>
+              <label>Unidade<input maxLength={6} value={productForm.unit} onChange={(e) => setProductForm({ ...productForm, unit: e.target.value.toUpperCase() })} placeholder="UN" /></label>
             </div>
             <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setShowProduct(false); setEditingProductId(null); }}>Cancelar</button><button className="primary">Salvar produto</button></div>
           </form>

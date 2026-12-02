@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { X, Printer, Clock, CheckCircle2, QrCode, Copy, PauseCircle, Play, Trash2 } from "lucide-react";
-import type { AuditLogEntry, Customer, HeldSale, Product, Sale, SaleItem, SalePayment, Supplier } from "../types";
+import { X, Printer, Clock, CheckCircle2, QrCode, Copy, PauseCircle, Play, Trash2, RefreshCw, CreditCard, FileCheck2 } from "lucide-react";
+import type { AuditLogEntry, Customer, FiscalDocument, HeldSale, Product, Sale, SaleItem, SalePayment, Supplier } from "../types";
 
 export const money = (v: number) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 export const dateTime = (v: string) => new Date(v.replace(" ", "T") + "Z").toLocaleString("pt-BR");
@@ -267,7 +268,14 @@ export function SaleDetailModal({
           <div>
             <h4>Pagamentos</h4>
             {payments.length ? payments.map((p) => (
-              <div key={p.id} className="summary-row"><span>{p.method}</span><b>{money(p.amount)}</b></div>
+              <div key={p.id} className="summary-row">
+                <span>
+                  {p.method}
+                  {p.card_brand ? ` (${p.card_brand}${p.installments && p.installments > 1 ? ` ${p.installments}x` : ""})` : ""}
+                  {p.nsu ? ` · NSU ${p.nsu}` : ""}
+                </span>
+                <b>{money(p.amount)}</b>
+              </div>
             )) : <div className="summary-row"><span>{sale.payment_method}</span><b>{money(sale.total)}</b></div>}
             {sale.cash_received !== null && sale.cash_received !== undefined && (
               <>
@@ -437,30 +445,125 @@ export function PixQrModal({
   qr,
   amount,
   onClose,
-  onCopy
+  onCopy,
+  onDynamicApproved
 }: {
-  qr: { payload: string; svg: string; pixKey: string };
+  qr: { mode: "static" | "dynamic"; provider: string; chargeId?: string; payload: string; svg: string; pixKey?: string };
   amount: number;
   onClose: () => void;
   onCopy: () => void;
+  onDynamicApproved?: (chargeId: string, provider: string) => void;
 }) {
+  const [pollStatus, setPollStatus] = useState<"pending" | "approved" | "cancelled" | "expired">("pending");
+  const [pollError, setPollError] = useState("");
+
+  useEffect(() => {
+    if (qr.mode !== "dynamic" || !qr.chargeId) return;
+    let active = true;
+    const check = async () => {
+      try {
+        const res = await window.smkon.checkDynamicPixStatus(qr.chargeId!);
+        if (!active) return;
+        setPollError("");
+        setPollStatus(res.status);
+        if (res.status === "approved") {
+          onDynamicApproved?.(qr.chargeId!, qr.provider);
+        }
+      } catch (e) {
+        if (active) setPollError(e instanceof Error ? e.message : "Erro ao consultar banco.");
+      }
+    };
+    const timer = setInterval(check, 3000);
+    return () => { active = false; clearInterval(timer); };
+  }, [qr.mode, qr.chargeId, qr.provider]);
+
   return (
     <div className="modal-backdrop">
       <div className="modal small-modal pix-modal">
         <div className="modal-head">
           <div>
-            <h2>Pagamento via PIX</h2>
-            <p>Mostre o QR Code ao cliente para pagamento exato.</p>
+            <h2>{qr.mode === "dynamic" ? `PIX Dinâmico (${qr.provider})` : "Pagamento via PIX"}</h2>
+            <p>{qr.mode === "dynamic" ? "Aguardando confirmação automática do banco..." : "Mostre o QR Code ao cliente para pagamento exato."}</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose}><X /></button>
         </div>
         <div className="pix-amount">{money(amount)}</div>
         <div className="pix-qr-box" dangerouslySetInnerHTML={{ __html: qr.svg }} />
-        <div className="pix-key-note"><QrCode size={14} /> Chave: <strong>{qr.pixKey}</strong></div>
+        {qr.mode === "dynamic" ? (
+          <div className="pix-key-note">
+            <RefreshCw size={14} className={pollStatus === "pending" ? "spin" : ""} />
+            <span>
+              {pollStatus === "approved"
+                ? "Pagamento confirmado!"
+                : pollStatus === "cancelled" || pollStatus === "expired"
+                  ? "Cobrança expirada ou cancelada."
+                  : `Consultando banco automaticamente... (ID ${qr.chargeId})`}
+            </span>
+          </div>
+        ) : (
+          <div className="pix-key-note"><QrCode size={14} /> Chave: <strong>{qr.pixKey}</strong></div>
+        )}
+        {pollError && <div className="form-error">{pollError}</div>}
         <div className="modal-actions">
           <button type="button" className="secondary" onClick={onCopy}><Copy size={14} /> Copiar código</button>
-          <button type="button" className="primary" onClick={onClose}>Concluir</button>
+          <button type="button" className="primary" onClick={onClose}>{qr.mode === "dynamic" ? "Fechar" : "Concluir"}</button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function PointOrderModal({
+  order,
+  amount,
+  method,
+  onClose,
+  onApproved
+}: {
+  order: { orderId: string };
+  amount: number;
+  method: "Débito" | "Crédito";
+  onClose: () => void;
+  onApproved: (orderId: string, nsu?: string | null) => void;
+}) {
+  const [statusText, setStatusText] = useState("Aguardando pagamento na maquininha Point...");
+  const [errorText, setErrorText] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    const timer = setInterval(async () => {
+      try {
+        const res = await window.smkon.checkPointOrder(order.orderId);
+        if (!active) return;
+        if (res.status === "approved") {
+          setStatusText("Pagamento aprovado na maquininha!");
+          onApproved(order.orderId, res.nsu);
+        } else if (res.status === "cancelled") {
+          setErrorText(`Operação não concluída (${res.rawStatus}).`);
+        } else {
+          setStatusText(`Aguardando cliente na Point (${res.rawStatus})...`);
+        }
+      } catch (e) {
+        if (active) setErrorText(e instanceof Error ? e.message : "Erro ao consultar terminal Point.");
+      }
+    }, 2500);
+    return () => { active = false; clearInterval(timer); };
+  }, [order.orderId]);
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal small-modal pix-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Maquininha Point SmartPOS</h2>
+            <p>{method} · Pedido {order.orderId}</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <div className="pix-amount">{money(amount)}</div>
+        <div className="pix-key-note"><CreditCard size={16} /> <span>{statusText}</span></div>
+        {errorText && <div className="form-error">{errorText}</div>}
+        <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar espera</button></div>
       </div>
     </div>
   );
@@ -468,10 +571,18 @@ export function PixQrModal({
 
 export function SaleSuccessModal({
   result,
+  fiscalDoc,
+  fiscalBusy,
+  onEmitNfce,
+  onPrintDanfe,
   onClose,
   onPrint
 }: {
   result: { id: string; number: number; total: number; changeAmount?: number };
+  fiscalDoc?: FiscalDocument | null;
+  fiscalBusy?: boolean;
+  onEmitNfce?: () => void;
+  onPrintDanfe?: (docId: string) => void;
   onClose: () => void;
   onPrint: () => void;
 }) {
@@ -487,8 +598,26 @@ export function SaleSuccessModal({
             <strong>{money(result.changeAmount || 0)}</strong>
           </div>
         )}
-        <div className="modal-actions center-actions">
-          <button type="button" className="secondary" onClick={onPrint}><Printer size={15} /> Reimprimir</button>
+        {fiscalDoc && (
+          <div className={`fiscal-status-box ${fiscalDoc.status === "authorized" ? "ok" : "warn"}`}>
+            <strong>
+              NFC-e #{fiscalDoc.number}: {fiscalDoc.status === "authorized" ? "Autorizada SEFAZ" : fiscalDoc.status === "contingency" ? "Contingência offline" : "Rejeitada"}
+            </strong>
+            <small>{fiscalDoc.c_stat} {fiscalDoc.x_motivo ? `· ${fiscalDoc.x_motivo}` : ""}</small>
+          </div>
+        )}
+        <div className="modal-actions center-actions" style={{ flexWrap: "wrap" }}>
+          <button type="button" className="secondary" onClick={onPrint}><Printer size={15} /> Recibo</button>
+          {(!fiscalDoc || fiscalDoc.status === "rejected") && onEmitNfce && (
+            <button type="button" className="secondary" disabled={fiscalBusy} onClick={onEmitNfce}>
+              <FileCheck2 size={15} /> {fiscalBusy ? "Emitindo..." : "Emitir NFC-e"}
+            </button>
+          )}
+          {(fiscalDoc?.status === "authorized" || fiscalDoc?.status === "contingency") && onPrintDanfe && (
+            <button type="button" className="secondary" onClick={() => onPrintDanfe(fiscalDoc.id)}>
+              <Printer size={15} /> DANFE NFC-e
+            </button>
+          )}
           <button type="button" className="primary" autoFocus onClick={onClose}>Nova venda (Enter)</button>
         </div>
       </div>

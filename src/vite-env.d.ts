@@ -8,6 +8,10 @@ import type {
   Customer,
   Supplier,
   StoreSettings,
+  PrinterSettings,
+  FiscalSettings,
+  FiscalDocument,
+  PaymentIntegrations,
   HeldSale,
   AuditLogEntry
 } from "./types";
@@ -45,20 +49,36 @@ declare global {
       adjustStock: (productId:string,movementType:string,quantity:number,reason:string) => Promise<{success:boolean;stock:number}>;
       listSales: () => Promise<Sale[]>;
       paymentTotals: () => Promise<Array<{method:string;total:number}>>;
-      createSale: (sale: {items: Array<{productId:string;quantity:number;unitPrice:number;discountAmount?:number}>;paymentMethod?:string;payments?:Array<{method:string;amount:number}>;customerId?:string;discountAmount?:number;cashReceived?:number;notes?:string;total:number}) => Promise<{id:string;number:number;total:number;changeAmount?:number}>;
+      createSale: (sale: {items: Array<{productId:string;quantity:number;unitPrice:number;discountAmount?:number}>;paymentMethod?:string;payments?:Array<{method:string;amount:number;cardBrand?:string;installments?:number;nsu?:string;externalId?:string;provider?:string}>;customerId?:string;discountAmount?:number;cashReceived?:number;notes?:string;total:number}) => Promise<{id:string;number:number;total:number;changeAmount?:number}>;
       cancelSale: (saleId:string, reason:string) => Promise<{success:boolean;saleNumber:number}>;
       listSaleItems: (saleId:string) => Promise<SaleItem[]>;
       getSaleDetails: (saleId:string) => Promise<{sale:Sale;items:SaleItem[];payments:SalePayment[]}>;
       listHeldSales: () => Promise<HeldSale[]>;
       saveHeldSale: (input:{label:string;customerId?:string;items:Array<{productId:string;quantity:number;discountAmount?:number}>;discountAmount?:number;notes?:string}) => Promise<HeldSale>;
       deleteHeldSale: (id:string) => Promise<{success:boolean}>;
-      printReceipt: (saleId:string) => Promise<{success:boolean;usedSystemDialog?:boolean;fallback?:boolean}>;
-      getPrinterSettings: () => Promise<{printerName:string;paperWidth:58|80;directPrint:boolean}>;
-      savePrinterSettings: (settings:{printerName:string;paperWidth:58|80;directPrint:boolean}) => Promise<{printerName:string;paperWidth:58|80;directPrint:boolean}>;
+      printReceipt: (saleId:string) => Promise<{success:boolean;usedSystemDialog?:boolean;fallback?:boolean;rawEscPos?:boolean}>;
+      getPrinterSettings: () => Promise<PrinterSettings>;
+      savePrinterSettings: (settings:Partial<PrinterSettings>) => Promise<PrinterSettings>;
       listPrinters: () => Promise<Array<{name:string;displayName:string;isDefault:boolean;status:number}>>;
+      openCashDrawer: (reason?:string) => Promise<{success:boolean;printerName:string}>;
       getStoreSettings: () => Promise<StoreSettings>;
       saveStoreSettings: (settings: Partial<StoreSettings>) => Promise<StoreSettings>;
       generatePixQr: (amount:number, txid?:string) => Promise<{configured:boolean;payload?:string;svg?:string;pixKey?:string}>;
+      getFiscalSettings: () => Promise<FiscalSettings>;
+      saveFiscalSettings: (settings: Partial<FiscalSettings> & {csc_token?:string;cert_password?:string}) => Promise<{success:boolean;cert_subject:string;cert_valid_to:string}>;
+      selectFiscalCertificate: () => Promise<{canceled:boolean;filePath?:string}>;
+      testFiscalCertificate: (certPath?:string, password?:string) => Promise<{subjectCN:string;validFrom:string;validTo:string;cnpj:string|null}>;
+      listFiscalDocuments: () => Promise<FiscalDocument[]>;
+      emitNfce: (saleId:string) => Promise<FiscalDocument>;
+      retransmitNfce: (docId:string) => Promise<FiscalDocument>;
+      cancelNfce: (docId:string, reason:string) => Promise<FiscalDocument>;
+      printDanfe: (docId:string) => Promise<{success:boolean}>;
+      getPaymentIntegrations: () => Promise<PaymentIntegrations>;
+      savePaymentIntegrations: (input: Partial<PaymentIntegrations> & {pix_token?:string;tef_token?:string}) => Promise<{success:boolean}>;
+      createDynamicPix: (amount:number, description:string, customerId?:string) => Promise<{configured:boolean;mode:"static"|"dynamic";provider:string;chargeId?:string;payload?:string;svg?:string;pixKey?:string;status?:string;expiresAt?:string|null}>;
+      checkDynamicPixStatus: (chargeId:string) => Promise<{status:"pending"|"approved"|"cancelled"|"expired";rawStatus:string}>;
+      createPointOrder: (amount:number, method:"Débito"|"Crédito", installments:number, externalReference:string) => Promise<{orderId:string;status:string}>;
+      checkPointOrder: (orderId:string) => Promise<{status:"pending"|"approved"|"cancelled";rawStatus:string;nsu?:string|null}>;
       currentCash: () => Promise<CashSession | null>;
       listCashSessions: () => Promise<CashSession[]>;
       openCash: (amount:number) => Promise<CashSession>;

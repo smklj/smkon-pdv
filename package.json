@@ -14,13 +14,17 @@
     "typecheck": "tsc -b --pretty"
   },
   "dependencies": {
+    "@types/node-forge": "^1.3.14",
     "@types/qrcode": "^1.5.6",
+    "@xmldom/xmldom": "^0.9.12",
     "better-sqlite3": "^11.8.1",
     "jsbarcode": "^3.12.1",
     "lucide-react": "^0.468.0",
+    "node-forge": "^1.4.4",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "xml-crypto": "^6.4.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",

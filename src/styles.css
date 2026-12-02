@@ -326,7 +326,7 @@ tbody tr:hover{background:#fafbfd}
 .shortcut-bar span{display:inline-flex;align-items:center;gap:5px}
 .shortcut-bar kbd{background:#fff;border:1px solid #d5dde6;border-bottom-width:2px;border-radius:5px;padding:2px 6px;font:700 9px ui-monospace,SFMono-Regular,Consolas,monospace;color:#24364b}
 .category-pills{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
-.cat-pill{border:1px solid #dce3eb;background:#fff;color:#526377;border-radius:20px;padding:6px 12px;font-size:11px;font-weight:600;transition:.15s}
+.cat-pill{border:1px solid #dce3eb;background:#fff;color:#526377;border-radius:20px;padding:6px 12px;font-size:11px;font-weight:600;transition:.15s;display:inline-flex;align-items:center;gap:6px}
 .cat-pill:hover{border-color:#9fb4ca;color:#1f3b5c}
 .cat-pill.active{background:#203c5e;border-color:#203c5e;color:#fff}
 .product-card-top{width:100%;display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
@@ -396,4 +396,10 @@ tbody tr:hover{background:#fafbfd}
 .hbar-label{display:flex;justify-content:space-between;font-size:11px;color:#415469}
 .hbar-track{height:9px;background:#eef2f6;border-radius:20px;overflow:hidden}
 .hbar-fill{height:100%;background:#294d73;border-radius:20px}
+.mono-cell{font-family:ui-monospace,Consolas,monospace;font-size:10px!important;max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.fiscal-status-box{width:100%;padding:10px 12px;border-radius:9px;display:flex;flex-direction:column;gap:3px;font-size:11px;text-align:left}
+.fiscal-status-box.ok{background:#e5f5ed;border:1px solid #b5e3cc;color:#13764f}
+.fiscal-status-box.warn{background:#fff3dc;border:1px solid #edd39c;color:#99600d}
+@keyframes smkonSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+.spin{animation:smkonSpin 1s linear infinite}
 @media(max-width:1200px){.pos-layout{grid-template-columns:minmax(0,1fr) 345px}}

@@ -1,11 +1,12 @@
 import Database from "better-sqlite3";
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
-type ProductInput = { id?: string; name: string; sku: string; barcode?: string; category?: string; size?: string; color?: string; price: number; cost?: number; stock?: number };
+type ProductInput = { id?: string; name: string; sku: string; barcode?: string; category?: string; size?: string; color?: string; price: number; cost?: number; stock?: number; ncm?: string; cfop?: string; csosn?: string; unit?: string; origin?: string };
+type SalePaymentInput = { method: string; amount: number; cardBrand?: string; installments?: number; nsu?: string; externalId?: string; provider?: string };
 type SaleInput = {
   items: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount?: number }>;
   paymentMethod?: string;
-  payments?: Array<{ method: string; amount: number }>;
+  payments?: SalePaymentInput[];
   customerId?: string;
   discountAmount?: number;
   cashReceived?: number;
@@ -152,6 +153,50 @@ export function openDatabase(filename: string) {
       notes TEXT, operator_id TEXT, operator_name TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS fiscal_settings (
+      id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      environment INTEGER NOT NULL DEFAULT 2,
+      uf TEXT NOT NULL DEFAULT 'SP',
+      cnpj TEXT, ie TEXT, legal_name TEXT, trade_name TEXT,
+      crt INTEGER NOT NULL DEFAULT 1,
+      street TEXT, street_number TEXT, neighborhood TEXT, city_name TEXT, city_ibge TEXT, zip_code TEXT, phone TEXT,
+      serie INTEGER NOT NULL DEFAULT 1, next_number INTEGER NOT NULL DEFAULT 1,
+      csc_id TEXT, csc_token_enc TEXT,
+      cert_path TEXT, cert_pass_enc TEXT, cert_subject TEXT, cert_valid_to TEXT,
+      allow_contingency INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS fiscal_documents (
+      id TEXT PRIMARY KEY,
+      sale_id TEXT NOT NULL REFERENCES sales(id),
+      sale_number INTEGER NOT NULL,
+      chave TEXT NOT NULL,
+      serie INTEGER NOT NULL,
+      number INTEGER NOT NULL,
+      environment INTEGER NOT NULL,
+      tp_emis INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('authorized','contingency','rejected','cancelled')),
+      c_stat TEXT,
+      x_motivo TEXT,
+      protocol TEXT,
+      qr_code_url TEXT,
+      xml_content TEXT,
+      cancel_protocol TEXT,
+      cancel_reason TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS payment_integrations (
+      id TEXT PRIMARY KEY,
+      pix_provider TEXT NOT NULL DEFAULT 'static',
+      pix_token_enc TEXT,
+      pix_sandbox INTEGER NOT NULL DEFAULT 0,
+      tef_provider TEXT NOT NULL DEFAULT 'manual',
+      tef_token_enc TEXT,
+      tef_device_id TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
   `);
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
@@ -195,6 +240,23 @@ export function openDatabase(filename: string) {
   const productColumns = db.prepare("PRAGMA table_info(products)").all() as Array<{ name: string }>;
   if (!productColumns.some(column => column.name === "size")) db.exec("ALTER TABLE products ADD COLUMN size TEXT");
   if (!productColumns.some(column => column.name === "color")) db.exec("ALTER TABLE products ADD COLUMN color TEXT");
+  for (const [name, definition] of [
+    ["ncm","TEXT NOT NULL DEFAULT '61091000'"],
+    ["cfop","TEXT NOT NULL DEFAULT '5102'"],
+    ["csosn","TEXT NOT NULL DEFAULT '102'"],
+    ["unit","TEXT NOT NULL DEFAULT 'UN'"],
+    ["origin","TEXT NOT NULL DEFAULT '0'"]
+  ] as const) {
+    if (!productColumns.some(column => column.name === name)) db.exec(`ALTER TABLE products ADD COLUMN ${name} ${definition}`);
+  }
+  const salePaymentColumns = db.prepare("PRAGMA table_info(sale_payments)").all() as Array<{ name: string }>;
+  for (const [name, definition] of [
+    ["card_brand","TEXT"], ["installments","INTEGER"], ["nsu","TEXT"], ["external_id","TEXT"], ["provider","TEXT"]
+  ] as const) {
+    if (!salePaymentColumns.some(column => column.name === name)) db.exec(`ALTER TABLE sale_payments ADD COLUMN ${name} ${definition}`);
+  }
+  db.prepare("INSERT OR IGNORE INTO fiscal_settings (id) VALUES ('default')").run();
+  db.prepare("INSERT OR IGNORE INTO payment_integrations (id) VALUES ('default')").run();
   const saleItemColumns = db.prepare("PRAGMA table_info(sale_items)").all() as Array<{ name:string }>;
   if (!saleItemColumns.some(column => column.name === "unit_cost")) {
     // Existing sales have no reliable historical cost. Keep NULL rather than inventing a past cost.
@@ -416,13 +478,18 @@ export function openDatabase(filename: string) {
       const existing = db.prepare("SELECT id,stock FROM products WHERE id=?").get(id) as {id:string;stock:number}|undefined;
       const values = { id, name:p.name.trim(), sku:p.sku.trim(), barcode:p.barcode?.trim() || null,
         category:p.category?.trim() || "Geral", size:p.size?.trim() || null, color:p.color?.trim() || null,
+        ncm:(p.ncm || "61091000").replace(/\D/g,"").padStart(8,"0").slice(0,8),
+        cfop:(p.cfop || "5102").replace(/\D/g,"").padStart(4,"0").slice(0,4),
+        csosn:(p.csosn || "102").replace(/\D/g,"").slice(0,3) || "102",
+        unit:(p.unit || "UN").trim().toUpperCase().slice(0,6) || "UN",
+        origin:(p.origin || "0").replace(/\D/g,"").slice(0,1) || "0",
         price:p.price, cost:p.cost ?? 0, stock:existing ? existing.stock : (p.stock ?? 0) };
       if (existing) {
         db.prepare(`UPDATE products SET name=@name,sku=@sku,barcode=@barcode,category=@category,size=@size,
-          color=@color,price=@price,cost=@cost,stock=@stock WHERE id=@id`).run(values);
+          color=@color,ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock WHERE id=@id`).run(values);
       } else {
-        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,price,cost,stock)
-          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@price,@cost,@stock)`).run(values);
+        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,ncm,cfop,csosn,unit,origin,price,cost,stock)
+          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
       }
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"product",id,existing?"product.updated":"product.created",JSON.stringify({sku:values.sku,name:values.name}));
@@ -545,8 +612,17 @@ export function openDatabase(filename: string) {
           insertSaleItem.run(randomUUID(), id, item.productId, item.quantity, item.effectiveUnitPrice, item.lineTotal, item.unitCost, item.clampedDiscount, item.originalPrice);
         }
         if (total > 0) {
-          const insertPayment = db.prepare("INSERT INTO sale_payments (id,sale_id,method,amount) VALUES (?,?,?,?)");
-          for (const payment of payments) insertPayment.run(randomUUID(), id, payment.method, Math.round(payment.amount * 100) / 100);
+          const insertPayment = db.prepare("INSERT INTO sale_payments (id,sale_id,method,amount,card_brand,installments,nsu,external_id,provider) VALUES (?,?,?,?,?,?,?,?,?)");
+          for (const payment of payments) {
+            insertPayment.run(
+              randomUUID(), id, payment.method, Math.round(payment.amount * 100) / 100,
+              payment.cardBrand?.trim() || null,
+              payment.installments ? Number(payment.installments) : null,
+              payment.nsu?.trim() || null,
+              payment.externalId?.trim() || null,
+              payment.provider?.trim() || null
+            );
+          }
         }
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"sale",id,"sale.created",JSON.stringify({number,total,discountAmount:saleDiscount,paymentLabel,operator:operator.name,customer:customer?.name||null}));
@@ -602,6 +678,120 @@ export function openDatabase(filename: string) {
     deleteHeldSale: (id:string) => {
       db.prepare("DELETE FROM held_sales WHERE id=?").run(id);
       return { success: true };
+    },
+    getFiscalSettingsRaw: () => db.prepare("SELECT * FROM fiscal_settings WHERE id='default'").get() as any,
+    saveFiscalSettingsRaw: (input: {
+      enabled:boolean; environment:1|2; uf:string; cnpj?:string; ie?:string; legal_name?:string; trade_name?:string;
+      crt:1|2|3; street?:string; street_number?:string; neighborhood?:string; city_name?:string; city_ibge?:string;
+      zip_code?:string; phone?:string; serie:number; next_number:number; csc_id?:string; csc_token_enc?:string|null;
+      cert_path?:string|null; cert_pass_enc?:string|null; cert_subject?:string|null; cert_valid_to?:string|null;
+      allow_contingency:boolean;
+    }, operator:OperatorIdentity) => {
+      const current = db.prepare("SELECT * FROM fiscal_settings WHERE id='default'").get() as any;
+      db.prepare(`UPDATE fiscal_settings SET
+        enabled=?,environment=?,uf=?,cnpj=?,ie=?,legal_name=?,trade_name=?,crt=?,
+        street=?,street_number=?,neighborhood=?,city_name=?,city_ibge=?,zip_code=?,phone=?,
+        serie=?,next_number=?,csc_id=?,csc_token_enc=?,cert_path=?,cert_pass_enc=?,cert_subject=?,cert_valid_to=?,
+        allow_contingency=?,updated_at=CURRENT_TIMESTAMP WHERE id='default'`).run(
+        input.enabled ? 1 : 0,
+        input.environment === 1 ? 1 : 2,
+        (input.uf || "SP").toUpperCase().slice(0,2),
+        input.cnpj?.replace(/\D/g,"").slice(0,14) || null,
+        input.ie?.replace(/\D/g,"").slice(0,20) || null,
+        input.legal_name?.trim().slice(0,120) || null,
+        input.trade_name?.trim().slice(0,120) || null,
+        [1,2,3].includes(Number(input.crt)) ? Number(input.crt) : 1,
+        input.street?.trim().slice(0,100) || null,
+        input.street_number?.trim().slice(0,20) || null,
+        input.neighborhood?.trim().slice(0,80) || null,
+        input.city_name?.trim().slice(0,80) || null,
+        input.city_ibge?.replace(/\D/g,"").slice(0,7) || null,
+        input.zip_code?.replace(/\D/g,"").slice(0,8) || null,
+        input.phone?.replace(/\D/g,"").slice(0,15) || null,
+        Math.max(1, Math.min(999, Number(input.serie) || 1)),
+        Math.max(1, Number(input.next_number) || 1),
+        input.csc_id?.trim().slice(0,10) || null,
+        input.csc_token_enc !== undefined ? input.csc_token_enc : current.csc_token_enc,
+        input.cert_path !== undefined ? input.cert_path : current.cert_path,
+        input.cert_pass_enc !== undefined ? input.cert_pass_enc : current.cert_pass_enc,
+        input.cert_subject !== undefined ? input.cert_subject : current.cert_subject,
+        input.cert_valid_to !== undefined ? input.cert_valid_to : current.cert_valid_to,
+        input.allow_contingency ? 1 : 0
+      );
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"fiscal_settings","default","fiscal.settings_updated",JSON.stringify({enabled:input.enabled,environment:input.environment,uf:input.uf,operator:operator.name}));
+      return db.prepare("SELECT * FROM fiscal_settings WHERE id='default'").get() as any;
+    },
+    allocateNextNfceNumber: () => {
+      const tx = db.transaction(() => {
+        const row = db.prepare("SELECT serie, next_number FROM fiscal_settings WHERE id='default'").get() as {serie:number;next_number:number};
+        const nNF = Number(row?.next_number || 1);
+        db.prepare("UPDATE fiscal_settings SET next_number=? WHERE id='default'").run(nNF + 1);
+        return { serie: Number(row?.serie || 1), number: nNF };
+      });
+      return tx();
+    },
+    listFiscalDocuments: () => db.prepare(`SELECT id,sale_id,sale_number,chave,serie,number,environment,tp_emis,status,c_stat,x_motivo,protocol,qr_code_url,cancel_protocol,cancel_reason,created_at,updated_at
+      FROM fiscal_documents ORDER BY datetime(created_at) DESC LIMIT 200`).all(),
+    getFiscalDocumentById: (id:string) => db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any,
+    getFiscalDocumentBySale: (saleId:string) => db.prepare("SELECT * FROM fiscal_documents WHERE sale_id=? ORDER BY datetime(created_at) DESC LIMIT 1").get(saleId) as any,
+    saveFiscalDocument: (doc: {
+      id?:string; sale_id:string; sale_number:number; chave:string; serie:number; number:number;
+      environment:number; tp_emis:number; status:"authorized"|"contingency"|"rejected"|"cancelled";
+      c_stat?:string|null; x_motivo?:string|null; protocol?:string|null; qr_code_url?:string|null; xml_content?:string|null;
+    }) => {
+      const id = doc.id || randomUUID();
+      const existing = doc.id ? db.prepare("SELECT id FROM fiscal_documents WHERE id=?").get(id) : null;
+      if (existing) {
+        db.prepare(`UPDATE fiscal_documents SET tp_emis=?,status=?,c_stat=?,x_motivo=?,protocol=?,qr_code_url=?,xml_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+          .run(doc.tp_emis, doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null, id);
+      } else {
+        db.prepare(`INSERT INTO fiscal_documents (id,sale_id,sale_number,chave,serie,number,environment,tp_emis,status,c_stat,x_motivo,protocol,qr_code_url,xml_content)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+            id, doc.sale_id, doc.sale_number, doc.chave, doc.serie, doc.number, doc.environment, doc.tp_emis,
+            doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null
+          );
+      }
+      return db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+    },
+    markFiscalDocumentCancelled: (id:string, cancelProtocol:string|null, reason:string, operator:OperatorIdentity) => {
+      db.prepare("UPDATE fiscal_documents SET status='cancelled',cancel_protocol=?,cancel_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+        .run(cancelProtocol, reason.trim(), id);
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"fiscal_document",id,"fiscal.cancelled",JSON.stringify({cancelProtocol,reason:reason.trim(),operator:operator.name}));
+      return db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+    },
+    getSaleForFiscal: (saleId:string) => {
+      const sale = db.prepare("SELECT * FROM sales WHERE id=?").get(saleId) as any;
+      if (!sale) throw new Error("Venda não encontrada.");
+      const items = db.prepare(`SELECT si.*, p.name AS product_name, p.sku, p.barcode, p.ncm, p.cfop, p.csosn, p.unit, p.origin
+        FROM sale_items si JOIN products p ON p.id=si.product_id WHERE si.sale_id=?`).all(saleId) as any[];
+      const payments = db.prepare("SELECT * FROM sale_payments WHERE sale_id=?").all(saleId) as any[];
+      const customer = sale.customer_id ? db.prepare("SELECT * FROM customers WHERE id=?").get(sale.customer_id) as any : null;
+      return { sale, items, payments, customer };
+    },
+    getPaymentIntegrationsRaw: () => db.prepare("SELECT * FROM payment_integrations WHERE id='default'").get() as any,
+    savePaymentIntegrationsRaw: (input: {
+      pix_provider:"static"|"mercadopago"|"asaas"; pix_token_enc?:string|null; pix_sandbox:boolean;
+      tef_provider:"manual"|"mercadopago_point"; tef_token_enc?:string|null; tef_device_id?:string|null;
+    }, operator:OperatorIdentity) => {
+      const current = db.prepare("SELECT * FROM payment_integrations WHERE id='default'").get() as any;
+      db.prepare(`UPDATE payment_integrations SET pix_provider=?,pix_token_enc=?,pix_sandbox=?,tef_provider=?,tef_token_enc=?,tef_device_id=?,updated_at=CURRENT_TIMESTAMP WHERE id='default'`)
+        .run(
+          input.pix_provider,
+          input.pix_token_enc !== undefined ? input.pix_token_enc : current.pix_token_enc,
+          input.pix_sandbox ? 1 : 0,
+          input.tef_provider,
+          input.tef_token_enc !== undefined ? input.tef_token_enc : current.tef_token_enc,
+          input.tef_device_id !== undefined ? (input.tef_device_id?.trim() || null) : current.tef_device_id
+        );
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"payment_integrations","default","payments.integrations_updated",JSON.stringify({pix_provider:input.pix_provider,tef_provider:input.tef_provider,operator:operator.name}));
+      return db.prepare("SELECT * FROM payment_integrations WHERE id='default'").get();
+    },
+    recordAudit: (entityType:string, entityId:string, action:string, details:unknown) => {
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(), entityType, entityId, action, JSON.stringify(details));
     },
     openCash: (amount: number, operator:OperatorIdentity) => {
       if (!Number.isFinite(amount) || amount < 0) throw new Error("Valor de abertura inválido.");
