@@ -1,0 +1,628 @@
+import type { FormEvent } from "react";
+import { X, Printer, Clock, CheckCircle2, QrCode, Copy, PauseCircle, Play, Trash2 } from "lucide-react";
+import type { AuditLogEntry, Customer, HeldSale, Product, Sale, SaleItem, SalePayment, Supplier } from "../types";
+
+export const money = (v: number) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+export const dateTime = (v: string) => new Date(v.replace(" ", "T") + "Z").toLocaleString("pt-BR");
+
+export function CustomerModal({
+  initial,
+  onClose,
+  onSaved
+}: {
+  initial?: Customer | null;
+  onClose: () => void;
+  onSaved: (customer: Customer) => void;
+}) {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const data = new FormData(e.currentTarget);
+    const saved = await window.smkon.saveCustomer({
+      id: initial?.id,
+      name: String(data.get("name") || ""),
+      document: String(data.get("document") || ""),
+      phone: String(data.get("phone") || ""),
+      email: String(data.get("email") || "")
+    });
+    onSaved(saved);
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal business-modal" onSubmit={handleSubmit}>
+        <div className="modal-head">
+          <div>
+            <h2>{initial ? "Editar cliente" : "Novo cliente"}</h2>
+            <p>Cadastre os dados do cliente para vincular às vendas e comprovantes.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <label>
+          Nome completo
+          <input name="name" required autoFocus maxLength={120} defaultValue={initial?.name || ""} placeholder="Ex.: Maria Oliveira" />
+        </label>
+        <div className="form-grid">
+          <label>
+            CPF / CNPJ
+            <input name="document" maxLength={18} defaultValue={initial?.document || ""} placeholder="000.000.000-00" />
+          </label>
+          <label>
+            Telefone / WhatsApp
+            <input name="phone" maxLength={24} defaultValue={initial?.phone || ""} placeholder="(11) 99999-9999" />
+          </label>
+          <label className="full-field">
+            E-mail
+            <input name="email" type="email" maxLength={160} defaultValue={initial?.email || ""} placeholder="cliente@email.com" />
+          </label>
+        </div>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit">Salvar cliente</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function StockAdjustModal({
+  product,
+  onClose,
+  onConfirm
+}: {
+  product: Product;
+  onClose: () => void;
+  onConfirm: (type: "entry" | "exit" | "adjustment", qty: number, reason: string) => Promise<void>;
+}) {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const data = new FormData(e.currentTarget);
+    const type = String(data.get("type")) as "entry" | "exit" | "adjustment";
+    const qty = Number(String(data.get("qty") || "").replace(",", "."));
+    const reason = String(data.get("reason") || "");
+    await onConfirm(type, qty, reason);
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal small-modal" onSubmit={handleSubmit}>
+        <div className="modal-head">
+          <div>
+            <h2>Movimentar estoque</h2>
+            <p>{product.name} · Saldo atual: <strong>{product.stock}</strong></p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <label>
+          Tipo de movimentação
+          <select name="type" defaultValue="entry">
+            <option value="entry">Entrada (somar ao saldo)</option>
+            <option value="exit">Saída / perda (subtrair do saldo)</option>
+            <option value="adjustment">Ajuste de inventário (define novo saldo)</option>
+          </select>
+        </label>
+        <label>
+          Quantidade / novo saldo
+          <input name="qty" required autoFocus type="number" min="0" step="0.001" defaultValue="1" />
+        </label>
+        <label>
+          Motivo obrigatório
+          <input name="reason" required maxLength={160} placeholder="Ex.: Contagem física, reposição manual, avaria" />
+        </label>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit">Confirmar movimentação</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function CashMovementModal({
+  onClose,
+  onConfirm
+}: {
+  onClose: () => void;
+  onConfirm: (type: "supply" | "withdrawal", amount: number, reason: string) => Promise<void>;
+}) {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const data = new FormData(e.currentTarget);
+    const type = String(data.get("type")) as "supply" | "withdrawal";
+    const amount = Number(String(data.get("amount") || "").replace(",", "."));
+    const reason = String(data.get("reason") || "");
+    await onConfirm(type, amount, reason);
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal small-modal" onSubmit={handleSubmit}>
+        <div className="modal-head">
+          <div>
+            <h2>Movimentação de caixa</h2>
+            <p>Registre suprimentos (entradas) ou sangrias (retiradas) do caixa aberto.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <label>
+          Operação
+          <select name="type" defaultValue="withdrawal">
+            <option value="withdrawal">Sangria (retirada de dinheiro)</option>
+            <option value="supply">Suprimento (reforço de troco)</option>
+          </select>
+        </label>
+        <label>
+          Valor (R$)
+          <input name="amount" required autoFocus type="number" min="0.01" step="0.01" placeholder="0,00" />
+        </label>
+        <label>
+          Motivo obrigatório
+          <input name="reason" required maxLength={160} placeholder="Ex.: Pagamento motoboy, reforço de moedas" />
+        </label>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit">Registrar</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function CancelSaleModal({
+  sale,
+  onClose,
+  onConfirm
+}: {
+  sale: Sale;
+  onClose: () => void;
+  onConfirm: (reason: string) => Promise<void>;
+}) {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const data = new FormData(e.currentTarget);
+    await onConfirm(String(data.get("reason") || ""));
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal small-modal" onSubmit={handleSubmit}>
+        <div className="modal-head">
+          <div>
+            <h2>Cancelar venda #{sale.number}</h2>
+            <p>Total {money(sale.total)} · O estoque dos itens será estornado automaticamente.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <label>
+          Motivo do cancelamento
+          <input name="reason" required autoFocus maxLength={200} placeholder="Ex.: Desistência do cliente, erro no lançamento" />
+        </label>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Voltar</button>
+          <button className="primary danger-btn" type="submit">Confirmar cancelamento</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function SaleDetailModal({
+  details,
+  onClose,
+  onPrint
+}: {
+  details: { sale: Sale; items: SaleItem[]; payments: SalePayment[] };
+  onClose: () => void;
+  onPrint: (saleId: string) => Promise<void>;
+}) {
+  const { sale, items, payments } = details;
+  return (
+    <div className="modal-backdrop">
+      <div className="modal purchase-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Venda #{sale.number}</h2>
+            <p>{dateTime(sale.created_at)} · Operador: {sale.operator_name || "—"}{sale.customer_name ? ` · Cliente: ${sale.customer_name}` : ""}</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <div className="detail-badges">
+          <span className={`pill ${sale.status === "completed" ? "pill-ok" : "pill-warn"}`}>
+            {sale.status === "completed" ? "Concluída" : "Cancelada"}
+          </span>
+          <span className="pill pill-neutral">{sale.payment_method}</span>
+          {sale.notes && <span className="pill pill-neutral">Obs.: {sale.notes}</span>}
+        </div>
+        {sale.status === "cancelled" && sale.cancellation_reason && (
+          <div className="form-error">
+            <strong>Motivo do cancelamento:</strong> {sale.cancellation_reason}
+            {sale.cancelled_at ? ` (${dateTime(sale.cancelled_at)})` : ""}
+          </div>
+        )}
+        <div className="table-wrap detail-table">
+          <table>
+            <thead>
+              <tr>
+                <th>PRODUTO</th>
+                <th>SKU</th>
+                <th className="right">QTD.</th>
+                <th className="right">UNIT.</th>
+                <th className="right">DESC.</th>
+                <th className="right">TOTAL</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.id}>
+                  <td className="strong">
+                    {item.product_name}
+                    {(item.size || item.color) && <small>{[item.size, item.color].filter(Boolean).join(" · ")}</small>}
+                  </td>
+                  <td>{item.sku}</td>
+                  <td className="right">{item.quantity}</td>
+                  <td className="right">{money(Number(item.original_unit_price || item.unit_price))}</td>
+                  <td className="right">{Number(item.discount_amount || 0) > 0 ? `-${money(Number(item.discount_amount))}` : "—"}</td>
+                  <td className="right strong">{money(item.line_total)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="sale-detail-summary">
+          <div>
+            <h4>Pagamentos</h4>
+            {payments.length ? payments.map((p) => (
+              <div key={p.id} className="summary-row"><span>{p.method}</span><b>{money(p.amount)}</b></div>
+            )) : <div className="summary-row"><span>{sale.payment_method}</span><b>{money(sale.total)}</b></div>}
+            {sale.cash_received !== null && sale.cash_received !== undefined && (
+              <>
+                <div className="summary-row"><span>Recebido em dinheiro</span><b>{money(sale.cash_received)}</b></div>
+                <div className="summary-row"><span>Troco devolvido</span><b>{money(sale.change_amount || 0)}</b></div>
+              </>
+            )}
+          </div>
+          <div>
+            <h4>Totais</h4>
+            <div className="summary-row"><span>Subtotal</span><b>{money(sale.subtotal ?? (sale.total + Number(sale.discount_amount || 0)))}</b></div>
+            <div className="summary-row"><span>Desconto geral</span><b>-{money(Number(sale.discount_amount || 0))}</b></div>
+            <div className="summary-row total-highlight"><span>Total final</span><b>{money(sale.total)}</b></div>
+          </div>
+        </div>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Fechar</button>
+          {sale.status === "completed" && (
+            <button type="button" className="primary" onClick={() => onPrint(sale.id)}>
+              <Printer size={15} /> Imprimir comprovante
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function PurchaseDetailModal({
+  purchase,
+  items,
+  onClose
+}: {
+  purchase: { number: number; supplier_name: string; total: number; created_at: string; operator_name: string | null };
+  items: Array<{ id: string; product_name: string; quantity: number; unit_cost: number; line_total: number }>;
+  onClose: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal business-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Compra #{purchase.number}</h2>
+            <p>{purchase.supplier_name} · {dateTime(purchase.created_at)} · {purchase.operator_name || "—"}</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <div className="table-wrap detail-table">
+          <table>
+            <thead><tr><th>PRODUTO</th><th className="right">QTD.</th><th className="right">CUSTO UNIT.</th><th className="right">TOTAL</th></tr></thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.id}>
+                  <td className="strong">{item.product_name}</td>
+                  <td className="right">{item.quantity}</td>
+                  <td className="right">{money(item.unit_cost)}</td>
+                  <td className="right strong">{money(item.line_total)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="purchase-total"><span>Total da entrada</span><b>{money(purchase.total)}</b></div>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
+      </div>
+    </div>
+  );
+}
+
+export function PayablePaymentsModal({
+  target,
+  payments,
+  onClose
+}: {
+  target: { purchase_number: number; installment_number: number; supplier_name: string };
+  payments: Array<{ id: string; amount: number; method: string; payment_date: string; operator_name: string | null }>;
+  onClose: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal business-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Histórico de pagamentos</h2>
+            <p>Compra #{target.purchase_number} · Parcela {target.installment_number} · {target.supplier_name}</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        {payments.length === 0 ? (
+          <div className="empty"><Clock size={22} /><span>Nenhum pagamento registrado para esta parcela.</span></div>
+        ) : (
+          <div className="table-wrap detail-table">
+            <table>
+              <thead><tr><th>DATA</th><th>FORMA</th><th>OPERADOR</th><th className="right">VALOR</th></tr></thead>
+              <tbody>
+                {payments.map((p) => (
+                  <tr key={p.id}>
+                    <td>{p.payment_date}</td>
+                    <td>{p.method}</td>
+                    <td>{p.operator_name || "—"}</td>
+                    <td className="right strong">{money(p.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
+      </div>
+    </div>
+  );
+}
+
+export function HeldSalesModal({
+  heldSales,
+  onClose,
+  onResume,
+  onDelete
+}: {
+  heldSales: HeldSale[];
+  onClose: () => void;
+  onResume: (held: HeldSale) => void;
+  onDelete: (id: string) => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal business-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Vendas em espera</h2>
+            <p>Retome um atendimento pausado ou remova carrinhos antigos.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        {heldSales.length === 0 ? (
+          <div className="empty"><PauseCircle size={24} /><span>Nenhuma venda pausada no momento.</span></div>
+        ) : (
+          <div className="held-list">
+            {heldSales.map((h) => {
+              let count = 0;
+              try {
+                const parsed = JSON.parse(h.items_json) as Array<{ quantity: number }>;
+                count = parsed.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+              } catch { count = 0; }
+              return (
+                <div key={h.id} className="held-card">
+                  <div>
+                    <strong>{h.label}</strong>
+                    <span>{count} item(ns){h.customer_name ? ` · ${h.customer_name}` : ""} · {dateTime(h.created_at)}</span>
+                  </div>
+                  <div className="actions-cell">
+                    <button type="button" className="primary" onClick={() => onResume(h)}><Play size={14} /> Retomar</button>
+                    <button type="button" className="table-action" onClick={() => onDelete(h.id)} title="Excluir"><Trash2 size={14} /></button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
+      </div>
+    </div>
+  );
+}
+
+export function PixQrModal({
+  qr,
+  amount,
+  onClose,
+  onCopy
+}: {
+  qr: { payload: string; svg: string; pixKey: string };
+  amount: number;
+  onClose: () => void;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal small-modal pix-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Pagamento via PIX</h2>
+            <p>Mostre o QR Code ao cliente para pagamento exato.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <div className="pix-amount">{money(amount)}</div>
+        <div className="pix-qr-box" dangerouslySetInnerHTML={{ __html: qr.svg }} />
+        <div className="pix-key-note"><QrCode size={14} /> Chave: <strong>{qr.pixKey}</strong></div>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onCopy}><Copy size={14} /> Copiar código</button>
+          <button type="button" className="primary" onClick={onClose}>Concluir</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function SaleSuccessModal({
+  result,
+  onClose,
+  onPrint
+}: {
+  result: { id: string; number: number; total: number; changeAmount?: number };
+  onClose: () => void;
+  onPrint: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal small-modal success-modal">
+        <div className="success-icon"><CheckCircle2 size={38} /></div>
+        <h2>Venda #{result.number} concluída!</h2>
+        <p>Total cobrado: <strong>{money(result.total)}</strong></p>
+        {Number(result.changeAmount || 0) > 0 && (
+          <div className="change-callout">
+            <span>Troco para o cliente</span>
+            <strong>{money(result.changeAmount || 0)}</strong>
+          </div>
+        )}
+        <div className="modal-actions center-actions">
+          <button type="button" className="secondary" onClick={onPrint}><Printer size={15} /> Reimprimir</button>
+          <button type="button" className="primary" autoFocus onClick={onClose}>Nova venda (Enter)</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AuditLogModal({
+  logs,
+  onClose
+}: {
+  logs: AuditLogEntry[];
+  onClose: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal purchase-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Trilha de auditoria</h2>
+            <p>Últimos eventos críticos registrados no banco local.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <div className="table-wrap detail-table">
+          <table>
+            <thead><tr><th>DATA</th><th>AÇÃO</th><th>ENTIDADE</th><th>DETALHES</th></tr></thead>
+            <tbody>
+              {logs.map((log) => (
+                <tr key={log.id}>
+                  <td>{dateTime(log.created_at)}</td>
+                  <td className="strong">{log.action}</td>
+                  <td>{log.entity_type}</td>
+                  <td className="audit-details">{log.details}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {logs.length === 0 && <div className="empty"><span>Nenhum evento registrado ainda.</span></div>}
+        </div>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
+      </div>
+    </div>
+  );
+}
+
+export function SupplierModal({
+  initial,
+  error,
+  onClose,
+  onSave
+}: {
+  initial?: Supplier | null;
+  error: string;
+  onClose: () => void;
+  onSave: (data: { id?: string; name: string; document: string; phone: string; email: string }) => Promise<void>;
+}) {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = new FormData(e.currentTarget);
+    await onSave({
+      id: initial?.id,
+      name: String(form.get("name") || "").trim(),
+      document: String(form.get("document") || "").trim(),
+      phone: String(form.get("phone") || "").trim(),
+      email: String(form.get("email") || "").trim()
+    });
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal business-modal" onSubmit={handleSubmit}>
+        <div className="modal-head">
+          <div>
+            <h2>{initial ? "Editar fornecedor" : "Novo fornecedor"}</h2>
+            <p>Cadastre os dados comerciais para vincular às entradas de mercadorias.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <label>
+          Nome / razão social
+          <input name="name" required autoFocus maxLength={120} defaultValue={initial?.name || ""} placeholder="Ex.: Distribuidora São Paulo" />
+        </label>
+        <div className="form-grid">
+          <label>CPF / CNPJ<input name="document" maxLength={18} defaultValue={initial?.document || ""} placeholder="Documento (opcional)" /></label>
+          <label>Telefone<input name="phone" maxLength={24} defaultValue={initial?.phone || ""} placeholder="(11) 00000-0000" /></label>
+          <label className="full-field">E-mail<input name="email" type="email" maxLength={160} defaultValue={initial?.email || ""} placeholder="compras@fornecedor.com.br" /></label>
+        </div>
+        {error && <div className="form-error">{error}</div>}
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit">Salvar fornecedor</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function HoldPromptModal({
+  defaultLabel,
+  onClose,
+  onConfirm
+}: {
+  defaultLabel: string;
+  onClose: () => void;
+  onConfirm: (label: string, notes: string) => Promise<void>;
+}) {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = new FormData(e.currentTarget);
+    await onConfirm(String(form.get("label") || "").trim(), String(form.get("notes") || "").trim());
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal small-modal" onSubmit={handleSubmit}>
+        <div className="modal-head">
+          <div>
+            <h2>Pausar venda atual</h2>
+            <p>O carrinho ficará salvo na fila de espera para retomada rápida.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+        </div>
+        <label>
+          Identificação do atendimento
+          <input name="label" required autoFocus maxLength={80} defaultValue={defaultLabel} placeholder="Ex.: Cliente balcão, Maria" />
+        </label>
+        <label>
+          Observação (opcional)
+          <input name="notes" maxLength={160} placeholder="Ex.: Foi buscar outro tamanho" />
+        </label>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit">Colocar em espera</button>
+        </div>
+      </form>
+    </div>
+  );
+}

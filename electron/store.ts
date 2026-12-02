@@ -3,10 +3,32 @@ import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 
 type ProductInput = { id?: string; name: string; sku: string; barcode?: string; category?: string; size?: string; color?: string; price: number; cost?: number; stock?: number };
 type SaleInput = {
-  items: Array<{ productId: string; quantity: number; unitPrice: number }>;
+  items: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount?: number }>;
   paymentMethod?: string;
   payments?: Array<{ method: string; amount: number }>;
+  customerId?: string;
+  discountAmount?: number;
+  cashReceived?: number;
+  notes?: string;
   total: number;
+};
+type StoreSettingsInput = {
+  store_name: string;
+  legal_name?: string;
+  document?: string;
+  phone?: string;
+  address?: string;
+  city?: string;
+  pix_key?: string;
+  receipt_footer?: string;
+  low_stock_threshold?: number;
+};
+type HeldSaleInput = {
+  label: string;
+  customerId?: string;
+  items: Array<{ productId: string; quantity: number; discountAmount?: number }>;
+  discountAmount?: number;
+  notes?: string;
 };
 type OperatorIdentity = { id:string; name:string; role:"admin"|"operator" };
 
@@ -116,6 +138,20 @@ export function openDatabase(filename: string) {
       payment_date TEXT NOT NULL, operator_id TEXT, operator_name TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS store_settings (
+      id TEXT PRIMARY KEY, store_name TEXT NOT NULL DEFAULT 'SMKON',
+      legal_name TEXT, document TEXT, phone TEXT, address TEXT,
+      city TEXT NOT NULL DEFAULT 'São Paulo', pix_key TEXT,
+      receipt_footer TEXT NOT NULL DEFAULT 'Obrigado pela preferência! Documento sem validade fiscal.',
+      low_stock_threshold INTEGER NOT NULL DEFAULT 5,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS held_sales (
+      id TEXT PRIMARY KEY, label TEXT NOT NULL, customer_id TEXT, customer_name TEXT,
+      items_json TEXT NOT NULL, discount_amount REAL NOT NULL DEFAULT 0,
+      notes TEXT, operator_id TEXT, operator_name TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
   `);
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
@@ -139,7 +175,12 @@ export function openDatabase(filename: string) {
   if (!saleColumns.some(column => column.name === "cancelled_at")) {
     db.exec("ALTER TABLE sales ADD COLUMN cancelled_at TEXT");
   }
-  for (const [name, definition] of [["operator_id","TEXT"],["operator_name","TEXT"],["cash_session_id","TEXT"]] as const) {
+  for (const [name, definition] of [
+    ["operator_id","TEXT"],["operator_name","TEXT"],["cash_session_id","TEXT"],
+    ["customer_id","TEXT"],["customer_name","TEXT"],["subtotal","REAL"],
+    ["discount_amount","REAL NOT NULL DEFAULT 0"],["cash_received","REAL"],
+    ["change_amount","REAL NOT NULL DEFAULT 0"],["notes","TEXT"]
+  ] as const) {
     if (!saleColumns.some(column => column.name === name)) db.exec(`ALTER TABLE sales ADD COLUMN ${name} ${definition}`);
   }
   const cashSessionColumns = db.prepare("PRAGMA table_info(cash_sessions)").all() as Array<{ name:string }>;
@@ -159,6 +200,14 @@ export function openDatabase(filename: string) {
     // Existing sales have no reliable historical cost. Keep NULL rather than inventing a past cost.
     db.exec("ALTER TABLE sale_items ADD COLUMN unit_cost REAL");
   }
+  if (!saleItemColumns.some(column => column.name === "discount_amount")) {
+    db.exec("ALTER TABLE sale_items ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0");
+  }
+  if (!saleItemColumns.some(column => column.name === "original_unit_price")) {
+    db.exec("ALTER TABLE sale_items ADD COLUMN original_unit_price REAL");
+  }
+  db.prepare(`INSERT OR IGNORE INTO store_settings (id,store_name,city,receipt_footer,low_stock_threshold)
+    VALUES ('default','SMKON','São Paulo','Obrigado pela preferência! Documento sem validade fiscal.',5)`).run();
 
   const count = (db.prepare("SELECT COUNT(*) AS n FROM products").get() as {n:number}).n;
   if (count === 0) {
@@ -174,7 +223,7 @@ export function openDatabase(filename: string) {
   }
 
   const pinDigest = (pin:string, salt:string) => scryptSync(pin, salt, 64).toString("hex");
-  const validatePin = (pin:string) => /^\\d{6,12}$/.test(pin);
+  const validatePin = (pin:string) => /^\d{6,12}$/.test(pin);
   const pinAlreadyUsed = (pin:string, excludeId?:string) => (db.prepare("SELECT id,pin_hash,pin_salt FROM operators").all() as any[])
     .some(row => row.id!==excludeId && timingSafeEqual(Buffer.from(pinDigest(pin,row.pin_salt),"hex"),Buffer.from(row.pin_hash,"hex")));
   const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,created_at:row.created_at}) : null;
@@ -236,20 +285,40 @@ export function openDatabase(filename: string) {
     },
     listProducts: () => db.prepare("SELECT * FROM products WHERE active=1 ORDER BY name").all(),
     listAllProducts: () => db.prepare("SELECT * FROM products ORDER BY active DESC,name").all(),
-    listCustomers: () => db.prepare("SELECT * FROM customers ORDER BY name").all(),
-    saveCustomer: (person: {name:string;document?:string;phone?:string;email?:string}) => {
+    listCustomers: () => db.prepare(`SELECT c.*,
+      COALESCE(COUNT(CASE WHEN s.status='completed' THEN 1 END),0) AS sales_count,
+      COALESCE(SUM(CASE WHEN s.status='completed' THEN s.total ELSE 0 END),0) AS total_spent
+      FROM customers c LEFT JOIN sales s ON s.customer_id=c.id
+      GROUP BY c.id ORDER BY c.name`).all(),
+    saveCustomer: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}, operator?:OperatorIdentity) => {
       if (!person.name?.trim()) throw new Error("Informe o nome do cliente.");
-      const id = randomUUID();
-      db.prepare("INSERT INTO customers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
-        .run(id, person.name.trim(), person.document || null, person.phone || null, person.email || null);
+      const id = person.id?.trim() || randomUUID();
+      const existing = person.id ? db.prepare("SELECT id FROM customers WHERE id=?").get(id) : undefined;
+      if (existing) {
+        db.prepare("UPDATE customers SET name=?,document=?,phone=?,email=? WHERE id=?")
+          .run(person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, id);
+      } else {
+        db.prepare("INSERT INTO customers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
+          .run(id, person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null);
+      }
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"customer",id,existing?"customer.updated":"customer.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
       return db.prepare("SELECT * FROM customers WHERE id=?").get(id);
     },
     listSuppliers: () => db.prepare("SELECT * FROM suppliers ORDER BY name").all(),
-    saveSupplier: (person: {name:string;document?:string;phone?:string;email?:string}) => {
+    saveSupplier: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}, operator?:OperatorIdentity) => {
       if (!person.name?.trim()) throw new Error("Informe o nome do fornecedor.");
-      const id = randomUUID();
-      db.prepare("INSERT INTO suppliers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
-        .run(id, person.name.trim(), person.document || null, person.phone || null, person.email || null);
+      const id = person.id?.trim() || randomUUID();
+      const existing = person.id ? db.prepare("SELECT id FROM suppliers WHERE id=?").get(id) : undefined;
+      if (existing) {
+        db.prepare("UPDATE suppliers SET name=?,document=?,phone=?,email=? WHERE id=?")
+          .run(person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, id);
+      } else {
+        db.prepare("INSERT INTO suppliers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
+          .run(id, person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null);
+      }
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"supplier",id,existing?"supplier.updated":"supplier.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
       return db.prepare("SELECT * FROM suppliers WHERE id=?").get(id);
     },
     listPurchases: () => db.prepare(`SELECT id,number,supplier_id,supplier_name,total,status,operator_name,created_at
@@ -317,9 +386,9 @@ export function openDatabase(filename: string) {
     },
     listPurchaseItems: (purchaseId:string) => db.prepare("SELECT * FROM purchase_items WHERE purchase_id=? ORDER BY rowid").all(purchaseId),
     listStockMovements: () => db.prepare("SELECT sm.*,p.name AS product_name,p.sku FROM stock_movements sm JOIN products p ON p.id=sm.product_id ORDER BY datetime(sm.created_at) DESC LIMIT 300").all(),
-    adjustStock: (productId:string, movementType:string, quantity:number, reason:string) => {
-      if (!["entry","exit","adjustment"].includes(movementType) || !Number.isFinite(quantity) || quantity <= 0 || !reason?.trim()) {
-        throw new Error("Informe tipo, quantidade positiva e motivo da movimentação.");
+    adjustStock: (productId:string, movementType:string, quantity:number, reason:string, operator?:OperatorIdentity) => {
+      if (!["entry","exit","adjustment"].includes(movementType) || !Number.isFinite(quantity) || (movementType==="adjustment" ? quantity < 0 : quantity <= 0) || !reason?.trim()) {
+        throw new Error("Informe tipo, quantidade válida e motivo da movimentação.");
       }
       const tx = db.transaction(() => {
         const product = db.prepare("SELECT * FROM products WHERE id=? AND active=1").get(productId) as any;
@@ -327,12 +396,13 @@ export function openDatabase(filename: string) {
         const delta = movementType === "entry" ? quantity : -quantity;
         if (movementType === "exit" && product.stock < quantity) throw new Error("Estoque insuficiente para essa saída.");
         const newStock = movementType === "adjustment" ? quantity : product.stock + delta;
+        const movementQty = movementType === "adjustment" ? Math.max(0.001, Math.abs(newStock - product.stock) || quantity) : quantity;
         db.prepare("UPDATE products SET stock=? WHERE id=?").run(newStock, productId);
         const id = randomUUID();
         db.prepare("INSERT INTO stock_movements (id,product_id,movement_type,quantity,reason) VALUES (?,?,?,?,?)")
-          .run(id, productId, movementType, quantity, reason.trim());
+          .run(id, productId, movementType, movementQty, reason.trim());
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-          .run(randomUUID(),"product",productId,"stock.movement",JSON.stringify({movementType,quantity,reason:reason.trim(),before:product.stock,after:newStock}));
+          .run(randomUUID(),"product",productId,"stock.movement",JSON.stringify({movementType,quantity,reason:reason.trim(),before:product.stock,after:newStock,operator:operator?.name}));
         return {success:true,stock:newStock};
       });
       return tx();
@@ -369,7 +439,7 @@ export function openDatabase(filename: string) {
     listSales: () => db.prepare("SELECT * FROM sales ORDER BY datetime(created_at) DESC LIMIT 200").all(),
     paymentTotals: () => db.prepare(`SELECT sp.method, SUM(sp.amount) AS total FROM sale_payments sp
       JOIN sales s ON s.id=sp.sale_id WHERE s.status='completed' GROUP BY sp.method ORDER BY sp.method`).all(),
-    cancelSale: (saleId: string, reason: string) => {
+    cancelSale: (saleId: string, reason: string, operator?:OperatorIdentity) => {
       const cleanReason = String(reason || "").trim();
       if (!cleanReason) throw new Error("Informe o motivo do cancelamento.");
       const tx = db.transaction(() => {
@@ -379,11 +449,13 @@ export function openDatabase(filename: string) {
         const items = db.prepare("SELECT product_id, quantity FROM sale_items WHERE sale_id=?").all(saleId) as Array<{product_id:string;quantity:number}>;
         for (const item of items) {
           db.prepare("UPDATE products SET stock=stock+? WHERE id=?").run(item.quantity, item.product_id);
+          db.prepare("INSERT INTO stock_movements (id,product_id,movement_type,quantity,reason) VALUES (?,?,?,?,?)")
+            .run(randomUUID(), item.product_id, "entry", item.quantity, `Estorno venda #${sale.number}: ${cleanReason}`);
         }
         db.prepare("UPDATE sales SET status='cancelled', cancellation_reason=?, cancelled_at=CURRENT_TIMESTAMP WHERE id=?")
           .run(cleanReason, saleId);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-          .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length }));
+          .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, operator: operator?.name }));
         return { success: true, saleNumber: sale.number };
       });
       return tx();
@@ -392,44 +464,145 @@ export function openDatabase(filename: string) {
       "SELECT si.*, p.name AS product_name, p.sku FROM sale_items si JOIN products p ON p.id=si.product_id WHERE si.sale_id=?"
     ).all(saleId),
     listSalePayments: (saleId:string) => db.prepare("SELECT * FROM sale_payments WHERE sale_id=? ORDER BY created_at").all(saleId),
+    getSaleDetails: (saleId:string) => {
+      const sale = db.prepare("SELECT * FROM sales WHERE id=?").get(saleId) as any;
+      if (!sale) throw new Error("Venda não encontrada.");
+      const items = db.prepare("SELECT si.*, p.name AS product_name, p.sku, p.size, p.color FROM sale_items si JOIN products p ON p.id=si.product_id WHERE si.sale_id=?").all(saleId);
+      const payments = db.prepare("SELECT * FROM sale_payments WHERE sale_id=? ORDER BY created_at").all(saleId);
+      return { sale, items, payments };
+    },
     createSale: (sale: SaleInput, operator:OperatorIdentity) => {
       if (!sale.items?.length) throw new Error("Adicione pelo menos um produto.");
       const allowedMethods = ["Dinheiro", "PIX", "Débito", "Crédito"];
       const payments = sale.payments?.length ? sale.payments : [{ method: sale.paymentMethod || "", amount: sale.total }];
-      if (!payments.length || payments.some(p => !allowedMethods.includes(p.method) || !Number.isFinite(p.amount) || p.amount <= 0)) {
-        throw new Error("Informe formas de pagamento e valores válidos.");
-      }
+      const saleDiscountRaw = Number(sale.discountAmount ?? 0);
+      if (!Number.isFinite(saleDiscountRaw) || saleDiscountRaw < 0) throw new Error("Desconto da venda inválido.");
+      const saleDiscount = Math.round(saleDiscountRaw * 100) / 100;
       const paymentTotal = Math.round(payments.reduce((sum, p) => sum + p.amount, 0) * 100) / 100;
       if (Math.abs(paymentTotal - sale.total) > 0.02) throw new Error("A soma dos pagamentos não confere com o total da venda.");
+      if (sale.total > 0 && (!payments.length || payments.some(p => !allowedMethods.includes(p.method) || !Number.isFinite(p.amount) || p.amount <= 0))) {
+        throw new Error("Informe formas de pagamento e valores válidos.");
+      }
+      const cashPaymentAmount = Math.round(payments.filter(p => p.method === "Dinheiro").reduce((sum, p) => sum + p.amount, 0) * 100) / 100;
+      const cashReceived = sale.cashReceived !== undefined && sale.cashReceived !== null ? Math.round(Number(sale.cashReceived) * 100) / 100 : null;
+      if (cashReceived !== null) {
+        if (!Number.isFinite(cashReceived) || cashReceived < 0) throw new Error("Valor recebido em dinheiro inválido.");
+        if (cashPaymentAmount > 0 && cashReceived < cashPaymentAmount - 0.001) {
+          throw new Error("Valor recebido em dinheiro é menor que o pagamento em dinheiro.");
+        }
+      }
+      const changeAmount = cashReceived !== null && cashPaymentAmount > 0 ? Math.round(Math.max(0, cashReceived - cashPaymentAmount) * 100) / 100 : 0;
       const id = randomUUID();
       const tx = db.transaction(() => {
+        let customer: {id:string;name:string}|undefined;
+        if (sale.customerId?.trim()) {
+          customer = db.prepare("SELECT id,name FROM customers WHERE id=?").get(sale.customerId.trim()) as {id:string;name:string}|undefined;
+          if (!customer) throw new Error("Cliente selecionado não encontrado.");
+        }
         const number = (db.prepare("SELECT COALESCE(MAX(number),0)+1 AS n FROM sales").get() as {n:number}).n;
-        let total = 0;
+        let itemsSubtotal = 0;
+        const normalizedItems: Array<{productId:string;quantity:number;effectiveUnitPrice:number;lineTotal:number;unitCost:number;clampedDiscount:number;originalPrice:number}> = [];
         for (const item of sale.items) {
           const product = db.prepare("SELECT * FROM products WHERE id=? AND active=1").get(item.productId) as any;
           if (!product) throw new Error("Produto não encontrado.");
           if (!Number.isFinite(item.quantity) || item.quantity <= 0) throw new Error("Quantidade inválida.");
           if (product.stock < item.quantity) throw new Error(`Estoque insuficiente: ${product.name}.`);
-          const lineTotal = Math.round(item.quantity * product.price * 100) / 100;
-          total += lineTotal;
-          db.prepare("UPDATE products SET stock=stock-? WHERE id=?").run(item.quantity, product.id);
-          db.prepare("INSERT INTO sale_items (id,sale_id,product_id,quantity,unit_price,line_total,unit_cost) VALUES (?,?,?,?,?,?,?)")
-            .run(randomUUID(), id, product.id, item.quantity, product.price, lineTotal, Number(product.cost)||0);
+          const grossLine = Math.round(item.quantity * product.price * 100) / 100;
+          const itemDiscount = Math.round(Number(item.discountAmount ?? 0) * 100) / 100;
+          if (!Number.isFinite(itemDiscount) || itemDiscount < 0 || itemDiscount > grossLine + 0.001) {
+            throw new Error(`Desconto inválido para o item ${product.name}.`);
+          }
+          const clampedDiscount = Math.min(grossLine, itemDiscount);
+          const lineTotal = Math.round((grossLine - clampedDiscount) * 100) / 100;
+          const effectiveUnitPrice = Math.round((lineTotal / item.quantity) * 10000) / 10000;
+          itemsSubtotal += lineTotal;
+          normalizedItems.push({
+            productId: product.id,
+            quantity: item.quantity,
+            effectiveUnitPrice,
+            lineTotal,
+            unitCost: Number(product.cost) || 0,
+            clampedDiscount,
+            originalPrice: Number(product.price)
+          });
         }
-        total = Math.round(total * 100) / 100;
+        itemsSubtotal = Math.round(itemsSubtotal * 100) / 100;
+        if (saleDiscount > itemsSubtotal + 0.001) throw new Error("O desconto geral não pode ser maior que o subtotal dos itens.");
+        const total = Math.round(Math.max(0, itemsSubtotal - saleDiscount) * 100) / 100;
         if (Math.abs(total - sale.total) > 0.02) throw new Error("O total da venda não confere.");
-        const paymentLabel = payments.map(p => p.method).filter((method, index, all) => all.indexOf(method) === index).join(" + ");
+        const paymentLabel = total === 0
+          ? "Desconto integral"
+          : payments.map(p => p.method).filter((method, index, all) => all.indexOf(method) === index).join(" + ");
         const activeCash = db.prepare("SELECT id FROM cash_sessions WHERE status='open' ORDER BY opened_at DESC LIMIT 1").get() as {id:string}|undefined;
         if (!activeCash) throw new Error("Abra o caixa antes de registrar vendas.");
-        db.prepare("INSERT INTO sales (id,number,total,payment_method,operator_id,operator_name,cash_session_id) VALUES (?,?,?,?,?,?,?)")
-          .run(id, number, total, paymentLabel, operator.id, operator.name, activeCash?.id ?? null);
-        const insertPayment = db.prepare("INSERT INTO sale_payments (id,sale_id,method,amount) VALUES (?,?,?,?)");
-        for (const payment of payments) insertPayment.run(randomUUID(), id, payment.method, Math.round(payment.amount * 100) / 100);
-        return { id, number, total };
+        db.prepare(`INSERT INTO sales (id,number,total,subtotal,discount_amount,payment_method,operator_id,operator_name,cash_session_id,customer_id,customer_name,cash_received,change_amount,notes)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(id, number, total, itemsSubtotal, saleDiscount, paymentLabel, operator.id, operator.name, activeCash.id, customer?.id ?? null, customer?.name ?? null, cashReceived, changeAmount, sale.notes?.trim() || null);
+        const updateStock = db.prepare("UPDATE products SET stock=stock-? WHERE id=?");
+        const insertSaleItem = db.prepare("INSERT INTO sale_items (id,sale_id,product_id,quantity,unit_price,line_total,unit_cost,discount_amount,original_unit_price) VALUES (?,?,?,?,?,?,?,?,?)");
+        for (const item of normalizedItems) {
+          updateStock.run(item.quantity, item.productId);
+          insertSaleItem.run(randomUUID(), id, item.productId, item.quantity, item.effectiveUnitPrice, item.lineTotal, item.unitCost, item.clampedDiscount, item.originalPrice);
+        }
+        if (total > 0) {
+          const insertPayment = db.prepare("INSERT INTO sale_payments (id,sale_id,method,amount) VALUES (?,?,?,?)");
+          for (const payment of payments) insertPayment.run(randomUUID(), id, payment.method, Math.round(payment.amount * 100) / 100);
+        }
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),"sale",id,"sale.created",JSON.stringify({number,total,discountAmount:saleDiscount,paymentLabel,operator:operator.name,customer:customer?.name||null}));
+        return { id, number, total, changeAmount };
       });
       return tx();
     },
     currentCash: () => db.prepare("SELECT * FROM cash_sessions WHERE status='open' ORDER BY opened_at DESC LIMIT 1").get() || null,
+    listCashSessions: () => db.prepare("SELECT * FROM cash_sessions ORDER BY datetime(opened_at) DESC LIMIT 100").all(),
+    listAuditLogs: (limit = 150) => db.prepare("SELECT * FROM audit_logs ORDER BY datetime(created_at) DESC, rowid DESC LIMIT ?").all(Math.min(500, Math.max(1, limit))),
+    getStoreSettings: () => db.prepare("SELECT * FROM store_settings WHERE id='default'").get(),
+    saveStoreSettings: (input:StoreSettingsInput, operator:OperatorIdentity) => {
+      const storeName = input.store_name?.trim();
+      if (!storeName) throw new Error("Informe o nome fantasia da loja.");
+      const threshold = Number(input.low_stock_threshold ?? 5);
+      if (!Number.isInteger(threshold) || threshold < 0 || threshold > 1000) {
+        throw new Error("O alerta de estoque mínimo deve ser um número inteiro entre 0 e 1000.");
+      }
+      db.prepare(`UPDATE store_settings SET store_name=?,legal_name=?,document=?,phone=?,address=?,city=?,pix_key=?,receipt_footer=?,low_stock_threshold=?,updated_at=CURRENT_TIMESTAMP WHERE id='default'`)
+        .run(
+          storeName.slice(0,80),
+          input.legal_name?.trim().slice(0,120) || null,
+          input.document?.trim().slice(0,30) || null,
+          input.phone?.trim().slice(0,30) || null,
+          input.address?.trim().slice(0,160) || null,
+          input.city?.trim().slice(0,60) || "São Paulo",
+          input.pix_key?.trim().slice(0,77) || null,
+          input.receipt_footer?.trim().slice(0,220) || "Obrigado pela preferência! Documento sem validade fiscal.",
+          threshold
+        );
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"store_settings","default","store.settings_updated",JSON.stringify({storeName,operator:operator.name}));
+      return db.prepare("SELECT * FROM store_settings WHERE id='default'").get();
+    },
+    listHeldSales: () => db.prepare("SELECT * FROM held_sales ORDER BY datetime(created_at) DESC").all(),
+    saveHeldSale: (input:HeldSaleInput, operator:OperatorIdentity) => {
+      if (!input.items?.length) throw new Error("O carrinho está vazio.");
+      const label = input.label?.trim() || "Venda em espera";
+      let customerName: string | null = null;
+      if (input.customerId?.trim()) {
+        const c = db.prepare("SELECT name FROM customers WHERE id=?").get(input.customerId.trim()) as {name:string}|undefined;
+        customerName = c?.name || null;
+      }
+      const id = randomUUID();
+      db.prepare(`INSERT INTO held_sales (id,label,customer_id,customer_name,items_json,discount_amount,notes,operator_id,operator_name)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(
+          id, label.slice(0,80), input.customerId?.trim() || null, customerName,
+          JSON.stringify(input.items), Math.max(0, Number(input.discountAmount) || 0),
+          input.notes?.trim() || null, operator.id, operator.name
+        );
+      return db.prepare("SELECT * FROM held_sales WHERE id=?").get(id);
+    },
+    deleteHeldSale: (id:string) => {
+      db.prepare("DELETE FROM held_sales WHERE id=?").run(id);
+      return { success: true };
+    },
     openCash: (amount: number, operator:OperatorIdentity) => {
       if (!Number.isFinite(amount) || amount < 0) throw new Error("Valor de abertura inválido.");
       if (db.prepare("SELECT id FROM cash_sessions WHERE status='open'").get()) throw new Error("Já existe um caixa aberto.");
@@ -622,8 +795,10 @@ export function openDatabase(filename: string) {
       const methods = db.prepare(`SELECT sp.method, SUM(sp.amount) AS total FROM sale_payments sp
         JOIN sales s ON s.id=sp.sale_id WHERE s.status='completed'
         AND date(s.created_at) BETWEEN ? AND ? GROUP BY sp.method ORDER BY total DESC`).all(fromDate,toDate);
+      const settings = db.prepare("SELECT low_stock_threshold FROM store_settings WHERE id='default'").get() as {low_stock_threshold?:number}|undefined;
+      const lowStockThreshold = Number(settings?.low_stock_threshold ?? 5);
       const lowStock = db.prepare(`SELECT id,name,sku,stock,cost,price FROM products
-        WHERE active=1 AND stock<=5 ORDER BY stock ASC,name COLLATE NOCASE LIMIT 20`).all();
+        WHERE active=1 AND stock<=? ORDER BY stock ASC,name COLLATE NOCASE LIMIT 30`).all(lowStockThreshold);
       const salesCount=Number(totals.sales_count)||0;
       const revenue=Math.round((Number(totals.revenue)||0)*100)/100;
       const historicalCost=Math.round((Number(items.historical_cost)||0)*100)/100;
@@ -634,7 +809,7 @@ export function openDatabase(filename: string) {
       return {fromDate,toDate,salesCount,revenue,averageTicket:salesCount?Math.round(revenue/salesCount*100)/100:0,
         unitsSold:Number(items.units)||0,historicalCost,historicalProfit,
         historicalMargin:revenueWithHistoricalCost?Math.round(historicalProfit/revenueWithHistoricalCost*10000)/100:0,
-        revenueWithHistoricalCost,unitsWithHistoricalCost,unitsWithoutHistoricalCost,
+        revenueWithHistoricalCost,unitsWithHistoricalCost,unitsWithoutHistoricalCost,lowStockThreshold,
         topProducts,daily,methods,lowStock};
     },
     financialOverview: (fromDate:string,toDate:string) => {

@@ -317,3 +317,83 @@ tbody tr:hover{background:#fafbfd}
 @media print{
   .label-barcode{max-width:100%;height:auto;max-height:17mm}
 }
+
+/* v2.8.0 — POS shortcuts, discounts, cash change, PIX QR, held sales, charts and modals */
+.offline-dot{background:#d08434;box-shadow:0 0 0 3px #d084341f}
+.pos-layout{grid-template-columns:minmax(0,1fr) 390px}
+.pos-head-actions{display:flex;align-items:center;gap:10px}
+.shortcut-bar{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:12px;font-size:10px;color:#687688}
+.shortcut-bar span{display:inline-flex;align-items:center;gap:5px}
+.shortcut-bar kbd{background:#fff;border:1px solid #d5dde6;border-bottom-width:2px;border-radius:5px;padding:2px 6px;font:700 9px ui-monospace,SFMono-Regular,Consolas,monospace;color:#24364b}
+.category-pills{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
+.cat-pill{border:1px solid #dce3eb;background:#fff;color:#526377;border-radius:20px;padding:6px 12px;font-size:11px;font-weight:600;transition:.15s}
+.cat-pill:hover{border-color:#9fb4ca;color:#1f3b5c}
+.cat-pill.active{background:#203c5e;border-color:#203c5e;color:#fff}
+.product-card-top{width:100%;display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.variant-chip{font-size:9px;font-weight:700;background:#eef3f8;color:#35567a;padding:3px 7px;border-radius:6px;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cart-customer-row{display:flex;align-items:center;gap:6px;padding:10px 16px;border-bottom:1px solid #edf0f4;background:#fafbfd}
+.cart-customer-row select{flex:1;height:35px;border:1px solid #dce3eb;background:#fff;border-radius:8px;padding:0 10px;font-size:11px;color:#24364b;min-width:0}
+.disc-chip{display:inline-flex;align-items:center;gap:4px;border:1px dashed #cfd8e2!important;background:#fff!important;color:#526579!important;width:auto!important;padding:0 7px!important;font-size:9px!important;font-weight:650}
+.disc-chip.active{border-style:solid!important;border-color:#203c5e!important;color:#203c5e!important;background:#edf3f9!important}
+.inline-item-discount{margin-top:4px}
+.inline-item-discount input{height:28px;width:115px;border:1px solid #cfd8e2;border-radius:6px;padding:0 8px;font-size:10px;color:#24364b}
+.cart-row-right{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.cart-row-right strong{font-size:11px;color:#26384d}
+.strike{font-size:9px;color:#93a0ae;text-decoration:line-through}
+.discount-bar{display:flex;align-items:center;gap:7px;margin-bottom:10px}
+.discount-type-toggle{display:flex;border:1px solid #dce3eb;border-radius:7px;overflow:hidden;flex-shrink:0}
+.discount-type-toggle button{border:0;background:#f8fafc;color:#526579;padding:7px 9px;font-size:10px;font-weight:700}
+.discount-type-toggle button.active{background:#203c5e;color:#fff}
+.discount-bar input{flex:1;min-width:0;height:34px;border:1px solid #dce3eb;background:#fff;border-radius:7px;padding:0 9px;font-size:11px;color:#24364b}
+.discount-preview{font-size:10px;font-weight:700;color:#16845b;white-space:nowrap}
+.payment-methods-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:8px}
+.pay-pill{height:38px;border:1px solid #dce3eb;background:#f8fafc;color:#394c62;border-radius:8px;font-size:11px;font-weight:650;transition:.15s}
+.pay-pill:hover{border-color:#9bb1c8;background:#fff}
+.pay-pill.active{background:#203c5e;border-color:#203c5e;color:#fff}
+.cash-tender-box{margin-top:9px;padding:10px;background:#f8fafc;border:1px solid #e3e9ef;border-radius:9px;display:grid;gap:8px}
+.cash-tender-box input{height:35px!important}
+.quick-bills{display:flex;flex-wrap:wrap;gap:5px}
+.quick-bills button{border:1px solid #d5dfe9;background:#fff;color:#2c4664;border-radius:6px;padding:5px 8px;font-size:10px;font-weight:700}
+.quick-bills button:hover{background:#edf3f9;border-color:#9db4cb}
+.pix-trigger{width:100%;margin-top:8px;height:36px}
+.clickable-row{cursor:pointer}
+.sales-toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.sales-toolbar .searchbox{margin-bottom:0;flex:1;min-width:260px}
+.sales-toolbar .category-pills{margin-bottom:0}
+.danger-btn{background:#b33a43!important;border-color:#b33a43!important}
+.danger-btn:hover{background:#942c34!important}
+.detail-badges{display:flex;flex-wrap:wrap;gap:8px}
+.detail-table{max-height:280px;overflow:auto;border:1px solid #e8edf2;border-radius:9px}
+.sale-detail-summary{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:14px;background:#f8fafc;border:1px solid #e5eaf0;border-radius:10px}
+.sale-detail-summary h4{margin:0 0 8px;font-size:11px;color:#526579;text-transform:uppercase;letter-spacing:.7px}
+.summary-row{display:flex;justify-content:space-between;font-size:11px;padding:3px 0;color:#586779}
+.summary-row b{color:#1f334a}
+.total-highlight{border-top:1px solid #dce3eb;margin-top:6px;padding-top:7px;font-size:13px}
+.held-list{display:grid;gap:9px;max-height:320px;overflow:auto}
+.held-card{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;border:1px solid #e3e8ee;background:#f8fafc;border-radius:10px}
+.held-card strong{display:block;font-size:12px;color:#1e3148}
+.held-card span{font-size:10px;color:#728193}
+.pix-modal{text-align:center;align-items:center}
+.pix-amount{font:800 24px Manrope;color:#182b45}
+.pix-qr-box{padding:12px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;display:inline-flex}
+.pix-key-note{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:#526579;word-break:break-all}
+.success-modal{text-align:center;align-items:center;padding:28px 24px}
+.success-icon{color:#16845b;margin-bottom:2px}
+.success-modal h2{margin:0;font:800 20px Manrope;color:#182b45}
+.success-modal p{margin:0;font-size:13px;color:#526579}
+.change-callout{width:100%;padding:14px;background:#e5f5ed;border:1px solid #b5e3cc;border-radius:10px;display:flex;flex-direction:column;gap:4px}
+.change-callout span{font-size:11px;color:#13764f;font-weight:700}
+.change-callout strong{font:800 26px Manrope;color:#0f5c3d}
+.center-actions{width:100%;justify-content:center}
+.audit-details{max-width:340px;white-space:normal!important;word-break:break-word;font-family:ui-monospace,Consolas,monospace;font-size:10px!important}
+.chart-bars{display:grid;grid-template-columns:repeat(7,1fr);gap:10px;padding:18px 20px 8px;height:145px;align-items:end}
+.chart-bar-col{display:flex;flex-direction:column;align-items:center;gap:6px;height:100%}
+.chart-bar-track{flex:1;width:100%;max-width:28px;background:#eef2f6;border-radius:6px;display:flex;align-items:flex-end;overflow:hidden}
+.chart-bar-fill{width:100%;background:linear-gradient(180deg,#426b9a,#203c5e);border-radius:6px 6px 0 0;transition:height .25s ease}
+.chart-bar-col span{font-size:9px;color:#7b8795;font-weight:650}
+.hbars{padding:16px 20px;display:grid;gap:12px}
+.hbar-row{display:grid;gap:5px}
+.hbar-label{display:flex;justify-content:space-between;font-size:11px;color:#415469}
+.hbar-track{height:9px;background:#eef2f6;border-radius:20px;overflow:hidden}
+.hbar-fill{height:100%;background:#294d73;border-radius:20px}
+@media(max-width:1200px){.pos-layout{grid-template-columns:minmax(0,1fr) 345px}}

@@ -2,7 +2,9 @@ import { app, BrowserWindow, ipcMain, dialog } from "electron";
 import path from "node:path";
 import fs from "node:fs";
 import Database from "better-sqlite3";
+import QRCode from "qrcode";
 import { openDatabase } from "./store";
+import { buildPixPayload } from "./pix";
 
 let mainWindow: BrowserWindow | null = null;
 let db: ReturnType<typeof openDatabase>;
@@ -36,12 +38,16 @@ const sessions = new Map<number,OperatorSession>();
 const loginAttempts = new Map<number,{count:number;blockedUntil:number}>();
 const operatorPermissions:Record<string,Array<"admin"|"operator">> = {
   "products:list":["admin","operator"], "products:list-all":["admin"], "products:set-active":["admin"], "products:save":["admin"],
-  "customers:list":["admin","operator"], "customers:save":["admin"], "suppliers:list":["admin","operator"], "suppliers:save":["admin"],
-  "stock:movements":["admin","operator"], "stock:adjust":["admin"],
+  "customers:list":["admin","operator"], "customers:save":["admin","operator"], "suppliers:list":["admin","operator"], "suppliers:save":["admin"],
+  "stock:movements":["admin","operator"], "stock:adjust":["admin"], "stock:insights":["admin"],
   "purchases:list":["admin"], "purchases:create":["admin"], "purchases:items":["admin"],
   "payables:list":["admin"], "payables:payments":["admin"], "payables:pay":["admin"], "finance:overview":["admin"], "reports:management":["admin"],
-  "sales:list":["admin","operator"], "sales:payment-totals":["admin"], "sales:create":["admin","operator"], "sales:cancel":["admin"], "sales:items":["admin","operator"], "sales:print-receipt":["admin","operator"],
-  "cash:current":["admin","operator"], "cash:open":["admin","operator"], "cash:close":["admin","operator"], "cash:summary":["admin","operator"], "cash:movements":["admin","operator"], "cash:movement":["admin","operator"],
+  "sales:list":["admin","operator"], "sales:payment-totals":["admin"], "sales:create":["admin","operator"], "sales:cancel":["admin"], "sales:items":["admin","operator"], "sales:details":["admin","operator"], "sales:print-receipt":["admin","operator"],
+  "sales:held:list":["admin","operator"], "sales:held:save":["admin","operator"], "sales:held:delete":["admin","operator"],
+  "printer:settings:get":["admin","operator"], "printer:settings:save":["admin"], "printer:list":["admin"],
+  "store:settings:get":["admin","operator"], "store:settings:save":["admin"], "pix:qr":["admin","operator"],
+  "cash:current":["admin","operator"], "cash:open":["admin","operator"], "cash:close":["admin","operator"], "cash:summary":["admin","operator"], "cash:movements":["admin","operator"], "cash:movement":["admin","operator"], "cash:sessions":["admin","operator"],
+  "audit:list":["admin"],
   "database:restore":["admin"], "database:backup":["admin"],
 };
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
@@ -137,9 +143,9 @@ function registerHandlers() {
   protectedHandle("products:set-active", (_event, id:string, active:boolean) => db.setProductActive(id,active));
   protectedHandle("products:save", (_event, product) => db.saveProduct(product));
   protectedHandle("customers:list", () => db.listCustomers());
-  protectedHandle("customers:save", (_event, person) => db.saveCustomer(person));
+  protectedHandle("customers:save", (event, person) => db.saveCustomer(person, sessions.get(event.sender.id)!));
   protectedHandle("suppliers:list", () => db.listSuppliers());
-  protectedHandle("suppliers:save", (_event, person) => db.saveSupplier(person));
+  protectedHandle("suppliers:save", (event, person) => db.saveSupplier(person, sessions.get(event.sender.id)!));
   protectedHandle("stock:movements", () => db.listStockMovements());
   protectedHandle("stock:insights", (_event, asOfDate:string) => db.inventoryInsights(asOfDate));
   protectedHandle("purchases:list", () => db.listPurchases());
@@ -150,12 +156,32 @@ function registerHandlers() {
   protectedHandle("payables:pay", (event, input) => db.registerPayablePayment(input, sessions.get(event.sender.id)!));
   protectedHandle("finance:overview", (_event, fromDate:string, toDate:string) => db.financialOverview(fromDate,toDate));
   protectedHandle("reports:management", (_event, fromDate:string, toDate:string) => db.managementReport(fromDate,toDate));
-  protectedHandle("stock:adjust", (_event, productId: string, movementType: string, quantity: number, reason: string) => db.adjustStock(productId,movementType,quantity,reason));
+  protectedHandle("stock:adjust", (event, productId: string, movementType: string, quantity: number, reason: string) => db.adjustStock(productId,movementType,quantity,reason,sessions.get(event.sender.id)!));
   protectedHandle("sales:list", () => db.listSales());
   protectedHandle("sales:payment-totals", () => db.paymentTotals());
   protectedHandle("sales:create", (event, sale) => db.createSale(sale, sessions.get(event.sender.id)!));
-  protectedHandle("sales:cancel", (_event, saleId: string, reason: string) => db.cancelSale(saleId, reason));
+  protectedHandle("sales:cancel", (event, saleId: string, reason: string) => db.cancelSale(saleId, reason, sessions.get(event.sender.id)!));
   protectedHandle("sales:items", (_event, saleId: string) => db.listSaleItems(saleId));
+  protectedHandle("sales:details", (_event, saleId: string) => db.getSaleDetails(saleId));
+  protectedHandle("sales:held:list", () => db.listHeldSales());
+  protectedHandle("sales:held:save", (event, input) => db.saveHeldSale(input, sessions.get(event.sender.id)!));
+  protectedHandle("sales:held:delete", (_event, id:string) => db.deleteHeldSale(id));
+  protectedHandle("store:settings:get", () => db.getStoreSettings());
+  protectedHandle("store:settings:save", (event, input) => db.saveStoreSettings(input, sessions.get(event.sender.id)!));
+  protectedHandle("pix:qr", async (_event, amount:number, txid?:string) => {
+    const store = db.getStoreSettings() as any;
+    if (!store?.pix_key) return { configured: false };
+    const payload = buildPixPayload({
+      pixKey: store.pix_key,
+      merchantName: store.store_name || "SMKON",
+      merchantCity: store.city || "Sao Paulo",
+      amount: Number(amount) > 0 ? Number(amount) : undefined,
+      txid
+    });
+    const svg = await QRCode.toString(payload, { type: "svg", margin: 1, width: 170, color: { dark: "#111111", light: "#ffffff" } });
+    return { configured: true, payload, svg, pixKey: store.pix_key };
+  });
+  protectedHandle("audit:list", (_event, limit?:number) => db.listAuditLogs(limit));
   protectedHandle("printer:settings:get", () => readPrinterSettings());
   protectedHandle("printer:settings:save", (_event, input:Partial<PrinterSettings>) => writePrinterSettings(input));
   protectedHandle("printer:list", async (event) => {
@@ -163,28 +189,43 @@ function registerHandlers() {
     return printers.map(printer=>({name:printer.name,displayName:printer.displayName,isDefault:printer.isDefault,status:printer.status}));
   });
   protectedHandle("sales:print-receipt", async (_event, saleId: string) => {
-    const sale = db.listSales().find((row: any) => row.id === saleId) as any;
-    if (!sale) throw new Error("Venda não encontrada para impressão.");
+    const details = db.getSaleDetails(saleId) as { sale: any; items: any[]; payments: any[] };
+    const { sale, items, payments } = details;
     if (sale.status !== "completed") throw new Error("Não é possível imprimir comprovante de venda cancelada.");
     const settings=readPrinterSettings();
-    const items = db.listSaleItems(saleId) as Array<any>;
-    const payments = db.listSalePayments(saleId) as Array<any>;
+    const store = (db.getStoreSettings() as any) || {};
     const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]!));
-    const currency = (value: number) => value.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-    const rows = items.map(item => `<tr><td>${esc(item.product_name)}<small>${esc(item.quantity)} x ${currency(item.unit_price)}</small></td><td>${currency(item.line_total)}</td></tr>`).join("");
-    const paymentRows = payments.map(payment => `<div class="line"><span>${esc(payment.method)}</span><b>${currency(payment.amount)}</b></div>`).join("");
+    const currency = (value: number) => Number(value||0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+    const formattedDate = new Date(String(sale.created_at).replace(" ","T")+"Z").toLocaleString("pt-BR");
+    const rows = items.map(item => {
+      const unitShow = Number(item.original_unit_price || item.unit_price);
+      const discLine = Number(item.discount_amount || 0) > 0 ? `<small>Desc. item: -${currency(item.discount_amount)}</small>` : "";
+      return `<tr><td>${esc(item.product_name)}<small>${esc(item.quantity)} x ${currency(unitShow)}</small>${discLine}</td><td>${currency(item.line_total)}</td></tr>`;
+    }).join("");
+    const paymentRows = payments.length
+      ? payments.map(payment => `<div class="line"><span>${esc(payment.method)}</span><b>${currency(payment.amount)}</b></div>`).join("")
+      : `<div class="line"><span>${esc(sale.payment_method)}</span><b>${currency(sale.total)}</b></div>`;
+    const discountHtml = Number(sale.discount_amount || 0) > 0
+      ? `<div class="line"><span>Subtotal</span><span>${currency(sale.subtotal ?? (sale.total + sale.discount_amount))}</span></div><div class="line"><span>Desconto</span><span>-${currency(sale.discount_amount)}</span></div>`
+      : "";
+    const cashHtml = sale.cash_received !== null && sale.cash_received !== undefined
+      ? `<div class="line"><span>Valor recebido (Dinheiro)</span><span>${currency(sale.cash_received)}</span></div><div class="line"><span>Troco</span><b>${currency(sale.change_amount || 0)}</b></div>`
+      : "";
+    const storeMeta = [store.legal_name, store.document ? `CPF/CNPJ: ${store.document}` : "", store.address, store.phone ? `Tel: ${store.phone}` : ""].filter(Boolean).map(line => `<p>${esc(line)}</p>`).join("");
+    const saleQrSvg = await QRCode.toString(`SMKON-VENDA-${sale.number}-${sale.id.slice(0,8)}`, { type: "svg", margin: 0, width: 74, color: { dark: "#111111", light: "#ffffff" } });
     const width=settings.paperWidth;
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>Comprovante SMKON</title><style>
-      @page{size:${width}mm auto;margin:2mm}*{box-sizing:border-box}html,body{margin:0;padding:0}body{font:12px Arial,sans-serif;color:#111;width:${width-4}mm;margin:0 auto}
-      h1{text-align:center;font-size:20px;letter-spacing:2px;margin:4px 0}p{text-align:center;margin:3px 0;color:#444}
-      hr{border:0;border-top:1px dashed #777;margin:9px 0}table{width:100%;border-collapse:collapse}td{padding:4px 0;vertical-align:top}
-      td:last-child{text-align:right;white-space:nowrap}small{display:block;color:#555;margin-top:2px}.line{display:flex;justify-content:space-between;margin:5px 0}
-      .total{font-size:17px;font-weight:bold}.foot{text-align:center;font-size:10px;margin-top:12px}
-      </style></head><body><h1>SMKON</h1><p>COMPROVANTE NÃO FISCAL</p><hr>
-      <div>Venda: #${sale.number}</div><div>Data: ${esc(sale.created_at)}</div><div>Operador: ${esc(sale.operator_name || "Não informado")}</div><hr>
-      <table>${rows}</table><hr><div class="line total"><span>TOTAL</span><b>${currency(sale.total)}</b></div>
-      <div style="font-weight:bold;margin-top:9px">PAGAMENTOS</div>${paymentRows}<hr>
-      <p class="foot">Obrigado pela preferência!<br>Documento sem validade fiscal.</p></body></html>`;
+      @page{size:${width}mm auto;margin:2mm}*{box-sizing:border-box}html,body{margin:0;padding:0}body{font:11.5px Arial,sans-serif;color:#111;width:${width-4}mm;margin:0 auto}
+      h1{text-align:center;font-size:18px;letter-spacing:1.5px;margin:4px 0}p{text-align:center;margin:2px 0;color:#444;font-size:10px}
+      hr{border:0;border-top:1px dashed #777;margin:8px 0}table{width:100%;border-collapse:collapse}td{padding:3.5px 0;vertical-align:top}
+      td:last-child{text-align:right;white-space:nowrap}small{display:block;color:#555;margin-top:1.5px;font-size:10px}.line{display:flex;justify-content:space-between;margin:4px 0}
+      .total{font-size:16px;font-weight:bold}.foot{text-align:center;font-size:10px;margin-top:10px}.qr{display:flex;flex-direction:column;align-items:center;margin-top:8px;gap:3px}
+      </style></head><body><h1>${esc(store.store_name || "SMKON")}</h1>${storeMeta}<p><strong>COMPROVANTE NÃO FISCAL</strong></p><hr>
+      <div>Venda: <b>#${sale.number}</b></div><div>Data: ${esc(formattedDate)}</div><div>Operador: ${esc(sale.operator_name || "Não informado")}</div>${sale.customer_name ? `<div>Cliente: ${esc(sale.customer_name)}</div>` : ""}<hr>
+      <table>${rows}</table><hr>${discountHtml}<div class="line total"><span>TOTAL</span><b>${currency(sale.total)}</b></div>
+      <div style="font-weight:bold;margin-top:8px;font-size:11px">PAGAMENTOS</div>${paymentRows}${cashHtml}${sale.notes ? `<hr><div style="font-size:10px">Obs.: ${esc(sale.notes)}</div>` : ""}<hr>
+      <div class="qr">${saleQrSvg}<small>#${sale.number} · ${esc(sale.id.slice(0,8).toUpperCase())}</small></div>
+      <p class="foot">${esc(store.receipt_footer || "Obrigado pela preferência! Documento sem validade fiscal.")}</p></body></html>`;
     const receiptWindow = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true } });
     await receiptWindow.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
     const printOptions:any={silent:settings.directPrint,printBackground:true,margins:{marginType:"none"}};
@@ -207,6 +248,7 @@ function registerHandlers() {
     } finally { if(!receiptWindow.isDestroyed()) receiptWindow.close(); }
   });
   protectedHandle("cash:current", () => db.currentCash());
+  protectedHandle("cash:sessions", () => db.listCashSessions());
   protectedHandle("cash:open", (event, openingAmount: number) => db.openCash(openingAmount, sessions.get(event.sender.id)!));
   protectedHandle("cash:close", (event, closingAmount: number) => db.closeCash(closingAmount, sessions.get(event.sender.id)!));
   protectedHandle("cash:summary", () => db.cashSummary());
