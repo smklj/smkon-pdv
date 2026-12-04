@@ -4,6 +4,7 @@ import fs from "node:fs";
 import Database from "better-sqlite3";
 import QRCode from "qrcode";
 import { openDatabase } from "./store";
+import { registerCloudAuthHandlers } from "./cloud-auth";
 import { buildPixPayload } from "./pix";
 import { buildCashDrawerCommand, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
 import {
@@ -137,6 +138,7 @@ app.whenReady().then(() => {
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
   db = openDatabase(databasePath);
   registerHandlers();
+  registerCloudAuthHandlers();
   createWindow();
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
