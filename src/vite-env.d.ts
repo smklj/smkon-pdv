@@ -93,6 +93,7 @@ declare global {
       getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
       setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
       getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
+      runCloudSyncNow: () => Promise<{accepted:number;failed:number;skipped?:string}>;
       getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
       setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
       getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
