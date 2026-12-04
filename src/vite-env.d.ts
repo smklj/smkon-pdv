@@ -24,6 +24,9 @@ declare global {
       setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
       login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
       logout: () => Promise<{success:boolean}>;
+      cloudAuthStatus: () => Promise<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>;
+      cloudSignIn: (email:string,password:string) => Promise<{id:string;email:string|null}>;
+      cloudSignOut: () => Promise<{success:boolean}>;
       listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string}>>;
       createOperator: (name:string,pin:string,role:"admin"|"operator") => Promise<unknown>;
       setOperatorActive: (id:string,active:boolean) => Promise<{success:boolean;active:boolean}>;
