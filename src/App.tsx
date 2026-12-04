@@ -23,29 +23,11 @@ import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigV
 type BrandProps = { className?: string };
 
 function BrandMark({ className = "" }: BrandProps) {
-  return (
-    <svg className={className} viewBox="0 0 100 100" role="img" aria-label="SMKON">
-      <defs>
-        <linearGradient id="smkon-mark-gradient" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#263f60" />
-          <stop offset="100%" stopColor="#101b2b" />
-        </linearGradient>
-      </defs>
-      <rect x="3" y="3" width="94" height="94" rx="27" fill="url(#smkon-mark-gradient)" stroke="#7890aa" strokeOpacity=".34" strokeWidth="1.5" />
-      <path d="M18 26h64" stroke="#fff" strokeOpacity=".08" strokeWidth="1" />
-      <text x="50" y="61" textAnchor="middle" fill="#fff" fontFamily="Arial, sans-serif" fontSize="31" fontWeight="900" letterSpacing="-2">SMK</text>
-    </svg>
-  );
+  return <img className={className} src="./branding/simbolo.webp" alt="Símbolo SMKON" />;
 }
 
 function BrandLogo({ className = "" }: BrandProps) {
-  return (
-    <div className={className} role="img" aria-label="SMKON">
-      <BrandMark className="auth-brand-symbol" />
-      <strong className="auth-brand-word">SMKON</strong>
-      <span className="auth-brand-caption">PDV · RETAIL SYSTEM</span>
-    </div>
-  );
+  return <img className={className} src="./branding/logo_principal.webp" alt="SMKON — Plataforma de Operação Digital" />;
 }
 
 type CartItem = { product: Product; quantity: number; discountAmount: number };
@@ -1073,7 +1055,7 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="version">SMKON PDV <span>v2.8.1</span></div>
+          <div className="version">SMKON PDV <span>v2.8.2</span></div>
           <div className="user">
             <div className="avatar">{authUser.name.slice(0, 2).toUpperCase()}</div>
             <div><b>{authUser.name}</b><span>{authUser.role === "admin" ? "Administrador" : "Operador de caixa"}</span></div>
