@@ -855,7 +855,9 @@ export function openDatabase(filename: string) {
       const tx=db.transaction(()=>{
         db.prepare("INSERT INTO cash_sessions (id,opening_amount,opened_by,opened_by_name) VALUES (?,?,?,?)").run(id, amount, operator.id, operator.name);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"cash_session",id,"cash.opened",JSON.stringify({openingAmount:amount,operator:operator.name}));
-        return db.prepare("SELECT * FROM cash_sessions WHERE id=?").get(id);
+        const session=db.prepare("SELECT * FROM cash_sessions WHERE id=?").get(id);
+        enqueueForCurrentTenant("cash_session",id,{event:"cash.opened",session,operator:{id:operator.id,name:operator.name}});
+        return session;
       });
       return tx();
     },
@@ -913,6 +915,8 @@ export function openDatabase(filename: string) {
           .run(counted,expected,difference,operator.id,operator.name,current.id);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"cash_session",current.id,"cash.closed",JSON.stringify({counted,expected,difference,operator:operator.name}));
+        enqueueForCurrentTenant("cash_session",current.id,{event:"cash.closed",sessionId:current.id,openingAmount:current.opening_amount,
+          expectedAmount:expected,closingAmount:counted,difference,operator:{id:operator.id,name:operator.name}});
         return { success:true, expected_amount:expected, closing_amount:counted, difference };
       });
       return tx();
@@ -957,6 +961,10 @@ export function openDatabase(filename: string) {
         db.prepare("UPDATE purchase_payables SET paid_amount=?,status=? WHERE id=?").run(parentPaid,parentStatus,installment.payable_id);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"purchase_payable",installment.payable_id,"payable.installment.payment",JSON.stringify({installmentId:input.installmentId,amount,method:input.method,paymentDate:input.paymentDate,balanceBefore:balance,balanceAfter:Math.round((balance-amount)*100)/100,operator:operator.name}));
+        const paymentId=(db.prepare("SELECT id FROM installment_payments WHERE installment_id=? ORDER BY rowid DESC LIMIT 1").get(input.installmentId) as {id:string}).id;
+        enqueueForCurrentTenant("payable_payment",paymentId,{id:paymentId,installmentId:input.installmentId,payableId:installment.payable_id,
+          amount,method:input.method.trim(),paymentDate:input.paymentDate,paidAmount:installmentPaid,status:installmentStatus,
+          operator:{id:operator.id,name:operator.name}});
         return {paidAmount:installmentPaid,balance:Math.round((Number(installment.total_amount)-installmentPaid)*100)/100,status:installmentStatus};
       });
       return tx();
