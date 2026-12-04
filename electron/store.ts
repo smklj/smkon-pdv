@@ -318,6 +318,18 @@ export function openDatabase(filename: string) {
   const pinAlreadyUsed = (pin:string, excludeId?:string) => (db.prepare("SELECT id,pin_hash,pin_salt FROM operators").all() as any[])
     .some(row => row.id!==excludeId && timingSafeEqual(Buffer.from(pinDigest(pin,row.pin_salt),"hex"),Buffer.from(row.pin_hash,"hex")));
   const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,created_at:row.created_at}) : null;
+  const enqueueForCurrentTenant = (entityType:string,entityId:string,payload:unknown,operation:"upsert"|"delete"="upsert") => {
+    const context=db.prepare("SELECT company_id,branch_id,terminal_id FROM sync_context WHERE id=1").get() as
+      {company_id:string|null;branch_id:string|null;terminal_id:string|null}|undefined;
+    // Local-only operation until this installation is explicitly bound to a tenant.
+    if(!context?.company_id || !context.branch_id || !context.terminal_id) return null;
+    const clientEventId=randomUUID();
+    db.prepare(`INSERT INTO sync_outbox
+      (id,client_event_id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,payload_json)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(randomUUID(),clientEventId,context.company_id,context.branch_id,
+        context.terminal_id,entityType,entityId,operation,JSON.stringify(payload??{}));
+    return clientEventId;
+  };
 
   return {
     close: () => db.close(),
@@ -471,6 +483,9 @@ export function openDatabase(filename: string) {
           db.prepare(`INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)`)
             .run(randomUUID(),"purchase",id,"purchase.received",JSON.stringify({number,supplierId:supplier.id,productId:item.product.id,quantity:item.quantity,unitCost:item.unitCost,previousStock:oldStock,newStock}));
         }
+        enqueueForCurrentTenant("purchase",id,{id,number,total,supplierId:supplier.id,supplierName:supplier.name,
+          items:normalized.map(item=>({productId:item.product.id,productName:item.product.name,quantity:item.quantity,unitCost:item.unitCost,lineTotal:item.lineTotal})),
+          installments:finalInstallmentPlan,operator:{id:operator.id,name:operator.name}});
         return {id,number,total};
       });
       return tx();
@@ -494,6 +509,8 @@ export function openDatabase(filename: string) {
           .run(id, productId, movementType, movementQty, reason.trim());
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"product",productId,"stock.movement",JSON.stringify({movementType,quantity,reason:reason.trim(),before:product.stock,after:newStock,operator:operator?.name}));
+        enqueueForCurrentTenant("stock_movement",id,{id,productId,movementType,quantity:movementQty,reason:reason.trim(),before:product.stock,after:newStock,
+          operator:operator?{id:operator.id,name:operator.name}:null});
         return {success:true,stock:newStock};
       });
       return tx();
@@ -552,6 +569,8 @@ export function openDatabase(filename: string) {
           .run(cleanReason, saleId);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, operator: operator?.name }));
+        enqueueForCurrentTenant("sale",saleId,{event:"sale.cancelled",saleId,saleNumber:sale.number,reason:cleanReason,
+          total:sale.total,items:items.map(item=>({productId:item.product_id,quantity:item.quantity})),operator:operator?{id:operator.id,name:operator.name}:null});
         return { success: true, saleNumber: sale.number };
       });
       return tx();
@@ -655,6 +674,13 @@ export function openDatabase(filename: string) {
         }
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"sale",id,"sale.created",JSON.stringify({number,total,discountAmount:saleDiscount,paymentLabel,operator:operator.name,customer:customer?.name||null}));
+        const saleItems=normalizedItems.map(item=>({productId:item.productId,quantity:item.quantity,unitPrice:item.effectiveUnitPrice,
+          lineTotal:item.lineTotal,unitCost:item.unitCost,discountAmount:item.clampedDiscount,originalUnitPrice:item.originalPrice}));
+        enqueueForCurrentTenant("sale",id,{id,number,total,subtotal:itemsSubtotal,discountAmount:saleDiscount,paymentMethod:paymentLabel,
+          customerId:customer?.id??null,customerName:customer?.name??null,cashSessionId:activeCash.id,cashReceived,changeAmount,
+          items:saleItems,payments:payments.map(payment=>({method:payment.method,amount:payment.amount,cardBrand:payment.cardBrand??null,
+            installments:payment.installments??null,nsu:payment.nsu??null,externalId:payment.externalId??null,provider:payment.provider??null})),
+          operator:{id:operator.id,name:operator.name}});
         return { id, number, total, changeAmount };
       });
       return tx();
@@ -863,6 +889,9 @@ export function openDatabase(filename: string) {
           .run(randomUUID(),session.id,movementType,Math.round(amount*100)/100,reason.trim(),operator.id,operator.name);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"cash_session",session.id,`cash.${movementType}`,JSON.stringify({amount,reason:reason.trim(),operator:operator.name}));
+        const movementId=(db.prepare("SELECT id FROM cash_movements WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(session.id) as {id:string}).id;
+        enqueueForCurrentTenant("cash_movement",movementId,{id:movementId,sessionId:session.id,movementType,amount:Math.round(amount*100)/100,
+          reason:reason.trim(),operator:{id:operator.id,name:operator.name}});
         return {success:true};
       });
       return tx();
