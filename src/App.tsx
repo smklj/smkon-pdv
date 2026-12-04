@@ -1073,7 +1073,7 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="version">SMKON PDV <span>v2.8.0</span></div>
+          <div className="version">SMKON PDV <span>v2.8.1</span></div>
           <div className="user">
             <div className="avatar">{authUser.name.slice(0, 2).toUpperCase()}</div>
             <div><b>{authUser.name}</b><span>{authUser.role === "admin" ? "Administrador" : "Operador de caixa"}</span></div>
