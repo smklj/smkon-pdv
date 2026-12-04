@@ -1072,10 +1072,14 @@ export function openDatabase(filename: string) {
           event.entityType,event.entityId,event.operation,JSON.stringify(event.payload??{}));
       return {clientEventId};
     },
-    listPendingSyncEvents: (limit=100) => db.prepare(`SELECT id,client_event_id,company_id,branch_id,terminal_id,
-      entity_type,entity_id,operation,payload_json,created_at,attempts
-      FROM sync_outbox WHERE synced_at IS NULL AND next_attempt_at<=CURRENT_TIMESTAMP
-      ORDER BY created_at,id LIMIT ?`).all(Math.max(1,Math.min(500,Math.trunc(limit)||100))),
+    listPendingSyncEvents: (limit=100,companyId?:string,branchId?:string,terminalId?:string) => {
+      if(!companyId || !branchId || !terminalId) return [];
+      return db.prepare(`SELECT id,client_event_id,company_id,branch_id,terminal_id,
+        entity_type,entity_id,operation,payload_json,created_at,attempts
+        FROM sync_outbox WHERE synced_at IS NULL AND next_attempt_at<=CURRENT_TIMESTAMP
+          AND company_id=? AND branch_id=? AND terminal_id=?
+        ORDER BY created_at,id LIMIT ?`).all(companyId,branchId,terminalId,Math.max(1,Math.min(500,Math.trunc(limit)||100)));
+    },
     markSyncEventsSynced: (ids:string[]) => {
       if(!Array.isArray(ids) || ids.length===0) return {updated:0};
       const update=db.prepare("UPDATE sync_outbox SET synced_at=CURRENT_TIMESTAMP,last_error=NULL WHERE id=? AND synced_at IS NULL");
