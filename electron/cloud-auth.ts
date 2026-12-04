@@ -63,7 +63,7 @@ async function restoreSession(): Promise<void> {
       if (error || !data.session) throw error || new Error("Sessão expirada.");
       persistSession(data.session);
     } catch {
-      persistSession(null);
+      // Preserve the encrypted refresh token when startup is offline; a later auth call can retry.
     }
   })();
   return restorePromise;
