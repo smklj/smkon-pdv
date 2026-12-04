@@ -92,7 +92,7 @@ export function registerCloudAuthHandlers(): void {
   ipcMain.handle("cloud-auth:sign-in", async (event, email: string, password: string) => {
     assertTrustedFrame(event);
     await restoreSession();
-    if (typeof email !== "string" || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) ||
+    if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
         typeof password !== "string" || password.length < 8 || password.length > 256) {
       throw new Error("Informe um e-mail válido e uma senha de 8 a 256 caracteres.");
     }
