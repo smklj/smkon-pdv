@@ -120,3 +120,51 @@ export function registerCloudAuthHandlers(): void {
     return { success: true };
   });
 }
+
+
+export type PendingCloudEvent = {
+  id: string;
+  client_event_id: string;
+  company_id: string;
+  branch_id: string;
+  terminal_id: string | null;
+  entity_type: string;
+  entity_id: string;
+  operation: "upsert" | "delete";
+  payload_json: string;
+  created_at: string;
+};
+
+export async function uploadCloudEvents(events: PendingCloudEvent[]): Promise<{
+  accepted: string[];
+  failed: Array<{ id: string; message: string }>;
+}> {
+  await restoreSession();
+  const { data: userData, error: userError } = await supabase.auth.getUser();
+  if (userError || !userData.user) throw new Error("Autenticação SaaS necessária para sincronizar.");
+
+  const accepted: string[] = [];
+  const failed: Array<{ id: string; message: string }> = [];
+  for (const event of events.slice(0, 100)) {
+    try {
+      const payload = JSON.parse(event.payload_json || "{}");
+      const { error } = await supabase.from("sync_events").insert({
+        company_id: event.company_id,
+        branch_id: event.branch_id,
+        terminal_id: event.terminal_id,
+        entity_type: event.entity_type,
+        entity_id: event.entity_id,
+        operation: event.operation,
+        payload,
+        client_event_id: event.client_event_id,
+        client_created_at: new Date(event.created_at + "Z").toISOString()
+      });
+      // A duplicate client_event_id means this exact event was already accepted by the server.
+      if (error && error.code !== "23505") throw new Error(error.message);
+      accepted.push(event.id);
+    } catch (error) {
+      failed.push({ id: event.id, message: error instanceof Error ? error.message : "Falha desconhecida" });
+    }
+  }
+  return { accepted, failed };
+}
