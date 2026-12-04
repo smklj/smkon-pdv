@@ -7,6 +7,7 @@ import {
   Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
+import SaaSOnboardingPanel from "./components/SaaSOnboardingPanel";
 import type {
   AuditLogEntry, CashSession, Customer, FiscalDocument, FiscalSettings, HeldSale,
   PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
@@ -1174,6 +1175,7 @@ export default function App() {
               <div><span className="eyebrow">SMKON CLOUD PLATFORM</span><h2>Seu negócio conectado.</h2><p>Gerencie a conexão da conta, acompanhe a fila de sincronização e mantenha o PDV local operando mesmo sem internet.</p></div>
               <div className={`saas-status ${cloudStatus.authenticated ? "is-connected" : "is-disconnected"}`}><span className="online-dot" />{cloudStatus.authenticated ? "Conta conectada" : "Conta desconectada"}</div>
             </div>
+            <SaaSOnboardingPanel />
             <div className="saas-metrics">
               <div className="saas-metric"><span>Eventos pendentes</span><b>{syncStats.pending ?? "—"}</b><small>Aguardando envio à nuvem</small></div>
               <div className="saas-metric"><span>Eventos sincronizados</span><b>{syncStats.synced ?? "—"}</b><small>Confirmados pelo servidor</small></div>
