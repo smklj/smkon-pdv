@@ -1,4 +1,4 @@
-# SMKON PDV — v2.7.0
+# SMKON PDV — v2.8.1
 
 Aplicação desktop de ponto de venda para varejo, construída com Electron, React, TypeScript e SQLite local.
 
@@ -191,3 +191,16 @@ O arquivo `smkon-pdv.sqlite` fica no diretório de dados do usuário do Electron
 ### Dependências e instalação
 
 A nova versão adiciona `jsbarcode` e `@types/jsbarcode`. Execute `npm install` antes do build.
+
+
+## v2.8.1 — Correções de empacotamento e identidade visual
+
+- Marca SMKON renderizada como SVG inline na configuração inicial e na sidebar, eliminando dependência de caminhos absolutos sob `file://`.
+- Favicon resolvido por caminho relativo ao pacote.
+- Menu nativo padrão do Electron removido.
+- DevTools desabilitadas em produção e mantidas no ambiente de desenvolvimento.
+- Janela principal com título padronizado, mínimo de 1280 × 720 e abertura maximizada.
+- Ícone-fonte vetorial em `build/icon.svg`; o script `npm run icons:generate` gera PNG transparente 1024 × 1024 e ICO multi-resolução (16, 24, 32, 48, 64, 128 e 256 px).
+- O workflow Windows gera os ícones antes de executar o typecheck e o empacotamento NSIS.
+
+Para gerar os ícones localmente, instale Pillow com `python -m pip install Pillow` e execute `npm run icons:generate`.
