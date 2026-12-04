@@ -27,9 +27,6 @@ declare global {
       cloudAuthStatus: () => Promise<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>;
       cloudSignIn: (email:string,password:string) => Promise<{id:string;email:string|null}>;
       cloudSignOut: () => Promise<{success:boolean}>;
-      cloudAuthStatus: () => Promise<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>;
-      cloudSignIn: (email:string,password:string) => Promise<{id:string;email:string|null}>;
-      cloudSignOut: () => Promise<{success:boolean}>;
       listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string}>>;
       createOperator: (name:string,pin:string,role:"admin"|"operator") => Promise<unknown>;
       setOperatorActive: (id:string,active:boolean) => Promise<{success:boolean;active:boolean}>;
@@ -93,6 +90,9 @@ declare global {
       listCashMovements: () => Promise<Array<{id:string;movement_type:string;amount:number;reason:string;operator_id?:string|null;operator_name?:string|null;created_at:string}>>;
       cashMovement: (type:string,amount:number,reason:string) => Promise<{success:boolean}>;
       listAuditLogs: (limit?:number) => Promise<AuditLogEntry[]>;
+      getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
+      setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
+      getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
       getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
       setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
       getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
