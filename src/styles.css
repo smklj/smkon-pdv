@@ -404,7 +404,13 @@ tbody tr:hover{background:#fafbfd}
 .spin{animation:smkonSpin 1s linear infinite}
 @media(max-width:1200px){.pos-layout{grid-template-columns:minmax(0,1fr) 345px}}
 
+/* Inline SMKON identity: independent of file:// asset resolution. */
+.auth-logo{width:240px;height:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;margin:0 auto 18px;object-fit:initial}
+.auth-brand-symbol{width:74px;height:74px;display:block}
+.auth-brand-word{font:800 24px Manrope,Arial,sans-serif;letter-spacing:3px;color:#203c5e}
+.auth-brand-caption{font-size:9px;font-weight:700;letter-spacing:2px;color:#7b8795}
+.brand-logo{width:46px;height:46px;object-fit:initial;flex-shrink:0}
 
-/* Identidade oficial SMKON — arquivos do pacote de marca fornecido. */
-.auth-logo{display:block;width:min(100%,250px);height:auto;object-fit:contain;margin:0 auto 18px;border-radius:8px}
-.brand-logo{display:block;width:46px;height:46px;object-fit:contain;flex-shrink:0;border-radius:12px}
+/* Identidade oficial SMKON — logos fornecidas pelo projeto. */
+.auth-logo{display:block;width:min(100%,260px);height:auto;max-height:150px;object-fit:contain;align-self:center;margin:0 auto 18px}
+.brand-logo{display:block;width:46px;height:46px;object-fit:contain;flex-shrink:0;border-radius:10px}

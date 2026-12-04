@@ -16,19 +16,13 @@ if icon.width != icon.height:
     top = (icon.height - side) // 2
     icon = icon.crop((left, top, left + side, top + side))
 
-# O pacote fornecido contém a aplicação visual oficial. Mantém-se a arte,
-# apenas redimensionada para os formatos exigidos pelo Windows.
 icon = icon.resize((256, 256), Image.Resampling.LANCZOS)
 icon.save(OUT / "icon.png", format="PNG", optimize=True)
-icon.save(
-    OUT / "icon.ico",
-    format="ICO",
-    sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-)
+icon.save(OUT / "icon.ico", format="ICO",
+          sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
 
 check = Image.open(OUT / "icon.ico")
-required = {(16,16), (24,24), (32,32), (48,48), (64,64), (128,128), (256,256)}
-actual = set(check.ico.sizes())
-if required - actual:
-    raise SystemExit(f"ICO incompleto: {sorted(required - actual)}")
-print(f"Ícone SMKON gerado de {SOURCE}; resoluções: {sorted(actual)}")
+required = {(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)}
+if required - set(check.ico.sizes()):
+    raise SystemExit(f"ICO incompleto: {sorted(required - set(check.ico.sizes()))}")
+print(f"Ícone SMKON gerado a partir de {SOURCE}")

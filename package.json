@@ -53,6 +53,7 @@
       "dist-electron/**/*",
       "package.json",
       "build/icon.ico",
+      "build/icon.svg",
       "build/icon.png"
     ],
     "win": {

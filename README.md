@@ -193,7 +193,7 @@ O arquivo `smkon-pdv.sqlite` fica no diretório de dados do usuário do Electron
 A nova versão adiciona `jsbarcode` e `@types/jsbarcode`. Execute `npm install` antes do build.
 
 
-## v2.8.2 — Correções de empacotamento e identidade visual
+## v2.8.1 — Correções de empacotamento e identidade visual
 
 - Marca SMKON renderizada como SVG inline na configuração inicial e na sidebar, eliminando dependência de caminhos absolutos sob `file://`.
 - Favicon resolvido por caminho relativo ao pacote.
@@ -208,7 +208,6 @@ Para gerar os ícones localmente, instale Pillow com `python -m pip install Pill
 
 ## v2.8.2 — Identidade visual oficial
 
-- Substituídas as marcas provisórias pelas imagens fornecidas no pacote SMKON_LOGOS.
-- Logo principal e símbolo aplicados à tela de configuração e à navegação lateral.
-- Ícone do aplicativo Windows gerado a partir da arte oficial `public/branding/app-icon.webp`, em múltiplas resoluções.
-- Favicon passa a utilizar a arte oficial do aplicativo.
+- Aplicadas a logo principal e o símbolo oficiais enviados para o projeto.
+- O ícone do aplicativo Windows é gerado diretamente da arte oficial em múltiplas resoluções.
+- O favicon utiliza a arte oficial do aplicativo.
