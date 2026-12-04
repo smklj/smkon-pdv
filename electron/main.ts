@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, Menu } from "electron";
 import path from "node:path";
 import fs from "node:fs";
 import Database from "better-sqlite3";
@@ -108,15 +108,22 @@ function protectedHandle(channel:string, listener:(event:Electron.IpcMainInvokeE
 }
 
 function createWindow() {
+  const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
   mainWindow = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 1100, minHeight: 700,
+    width: 1440, height: 900, minWidth: 1280, minHeight: 720,
     backgroundColor: "#f4f6f8",
     title: "SMKON PDV",
+    icon: path.join(app.getAppPath(), "build", "icon.ico"),
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
-      contextIsolation: true, nodeIntegration: false, sandbox: true
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      devTools: isDevelopment
     }
   });
+  mainWindow.removeMenu();
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.maximize();
   const webContentsId=mainWindow.webContents.id;
   mainWindow.webContents.once("destroyed",()=>{sessions.delete(webContentsId);loginAttempts.delete(webContentsId);});
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -125,6 +132,8 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
+  app.on("browser-window-created", (_event, window) => { window.removeMenu(); });
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
   db = openDatabase(databasePath);
   registerHandlers();
