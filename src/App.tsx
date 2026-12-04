@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
-  Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined,
+  Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined, Cloud,
   CircleDollarSign, ClipboardList, CreditCard, LayoutDashboard, Package,
   Plus, Search, Settings, ShoppingCart, Store, Wallet, X, Check, LogOut,
   Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
+import SaaSOnboardingPanel from "./components/SaaSOnboardingPanel";
 import type {
   AuditLogEntry, CashSession, Customer, FiscalDocument, FiscalSettings, HeldSale,
   PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
@@ -75,6 +76,14 @@ export default function App() {
   const [setupRequired, setSetupRequired] = useState(false);
   const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator" } | null>(null);
   const [authPin, setAuthPin] = useState("");
+  const [cloudStatus, setCloudStatus] = useState<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>({configured:false,authenticated:false,user:null});
+  const [cloudEmail, setCloudEmail] = useState("");
+  const [cloudPassword, setCloudPassword] = useState("");
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudError, setCloudError] = useState("");
+  const [syncContext, setSyncContext] = useState<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}|null>(null);
+  const [syncStats, setSyncStats] = useState<{pending:number|null;synced:number|null}>({pending:null,synced:null});
+  const [syncBusy, setSyncBusy] = useState(false);
   const [setupName, setSetupName] = useState("");
   const [setupPin, setSetupPin] = useState("");
   const [setupPinConfirm, setSetupPinConfirm] = useState("");
@@ -201,6 +210,32 @@ export default function App() {
   const emptyProductForm = { name: "", sku: "", barcode: "", category: "Geral", size: "", color: "", ncm: "61091000", cfop: "5102", csosn: "102", unit: "UN", origin: "0", price: "", cost: "", stock: "" };
   const [productForm, setProductForm] = useState(emptyProductForm);
 
+  async function refreshCloudPanel() {
+    const [status, context, stats] = await Promise.all([window.smkon.cloudAuthStatus(), window.smkon.getSyncContext(), window.smkon.getSyncOutboxStats()]);
+    setCloudStatus(status); setSyncContext(context); setSyncStats(stats);
+  }
+
+  async function signInCloud(e: FormEvent) {
+    e.preventDefault(); setCloudBusy(true); setCloudError("");
+    try { await window.smkon.cloudSignIn(cloudEmail.trim(), cloudPassword); setCloudPassword(""); await refreshCloudPanel(); setNotice("Conta SMKON conectada à nuvem."); }
+    catch (error) { setCloudError(error instanceof Error ? error.message : "Não foi possível conectar à nuvem."); }
+    finally { setCloudBusy(false); }
+  }
+
+  async function signOutCloud() {
+    setCloudBusy(true); setCloudError("");
+    try { await window.smkon.cloudSignOut(); await refreshCloudPanel(); setNotice("Conta desconectada. Os dados locais continuam disponíveis."); }
+    catch (error) { setCloudError(error instanceof Error ? error.message : "Não foi possível desconectar."); }
+    finally { setCloudBusy(false); }
+  }
+
+  async function runCloudSync() {
+    setSyncBusy(true); setCloudError("");
+    try { const result = await window.smkon.runCloudSyncNow(); await refreshCloudPanel(); setNotice(result.skipped ? `Sincronização não executada: ${result.skipped}` : `Sincronização concluída: ${result.accepted} evento(s) aceito(s), ${result.failed} falha(s).`); }
+    catch (error) { setCloudError(error instanceof Error ? error.message : "Falha na sincronização."); }
+    finally { setSyncBusy(false); }
+  }
+
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
@@ -251,6 +286,7 @@ export default function App() {
   }, []);
 
   useEffect(() => { if (authUser) refresh().catch((e) => setNotice(e.message)); }, [authUser]);
+  useEffect(() => { if (authUser?.role === "admin") refreshCloudPanel().catch((e) => setCloudError(e instanceof Error ? e.message : "Falha ao consultar a nuvem.")); }, [authUser]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Operadores") window.smkon.listOperators().then(setOperators).catch((e) => setNotice(e.message)); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Financeiro") loadFinancialReport(); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
@@ -976,7 +1012,8 @@ export default function App() {
     { name: "Financeiro", icon: Wallet },
     { name: "Relatórios", icon: ChartNoAxesCombined },
     { name: "Operadores", icon: Settings },
-    { name: "Configurações", icon: Settings }
+    { name: "Configurações", icon: Settings },
+    { name: "SaaS & Nuvem", icon: Cloud }
   ];
 
   if (!authReady) {
@@ -1129,6 +1166,51 @@ export default function App() {
                 </div>
               </div>
             </div>
+          </section>
+        )}
+
+        {page === "SaaS & Nuvem" && authUser.role === "admin" && (
+          <section className="content saas-page">
+            <div className="saas-intro">
+              <div><span className="eyebrow">SMKON CLOUD PLATFORM</span><h2>Seu negócio conectado.</h2><p>Gerencie a conexão da conta, acompanhe a fila de sincronização e mantenha o PDV local operando mesmo sem internet.</p></div>
+              <div className={`saas-status ${cloudStatus.authenticated ? "is-connected" : "is-disconnected"}`}><span className="online-dot" />{cloudStatus.authenticated ? "Conta conectada" : "Conta desconectada"}</div>
+            </div>
+            <SaaSOnboardingPanel />
+            <div className="saas-metrics">
+              <div className="saas-metric"><span>Eventos pendentes</span><b>{syncStats.pending ?? "—"}</b><small>Aguardando envio à nuvem</small></div>
+              <div className="saas-metric"><span>Eventos sincronizados</span><b>{syncStats.synced ?? "—"}</b><small>Confirmados pelo servidor</small></div>
+              <div className="saas-metric"><span>Autenticação</span><b>{cloudStatus.authenticated ? "Ativa" : "Inativa"}</b><small>{cloudStatus.configured ? "Supabase configurado" : "Credenciais não configuradas"}</small></div>
+            </div>
+            <div className="saas-columns">
+              <div className="panel saas-panel">
+                <div className="panel-head"><div><h3>Conta SMKON</h3><p>Acesso seguro à plataforma em nuvem</p></div><Cloud size={20} /></div>
+                <div className="saas-panel-body">
+                  {cloudStatus.authenticated ? <>
+                    <div className="saas-account"><div className="saas-account-avatar">{(cloudStatus.user?.email || "SM").slice(0,2).toUpperCase()}</div><div><b>{cloudStatus.user?.email || "Usuário autenticado"}</b><span>Identidade Supabase Auth</span></div><CheckCircle2 size={19} /></div>
+                    <button className="secondary" disabled={cloudBusy} onClick={signOutCloud}>Desconectar conta</button>
+                  </> : <form className="saas-login" onSubmit={signInCloud}>
+                    <p>Entre com o usuário criado no ambiente SMKON. O login do PDV local continua independente.</p>
+                    <label>E-mail corporativo<input type="email" required autoComplete="username" value={cloudEmail} onChange={(e) => setCloudEmail(e.target.value)} placeholder="voce@empresa.com.br" /></label>
+                    <label>Senha<input type="password" required autoComplete="current-password" value={cloudPassword} onChange={(e) => setCloudPassword(e.target.value)} placeholder="Sua senha da conta" /></label>
+                    <button className="primary" type="submit" disabled={cloudBusy || !cloudStatus.configured}>{cloudBusy ? "Conectando..." : "Conectar à SMKON Cloud"}</button>
+                    {!cloudStatus.configured && <small>As credenciais do Supabase ainda não estão configuradas neste terminal.</small>}
+                  </form>}
+                  {cloudError && <div className="auth-error">{cloudError}</div>}
+                </div>
+              </div>
+              <div className="panel saas-panel">
+                <div className="panel-head"><div><h3>Sincronização e dispositivo</h3><p>Estado local da instalação e fila de eventos</p></div><RefreshCw size={19} /></div>
+                <div className="saas-panel-body">
+                  <div className="saas-detail"><span>Empresa vinculada</span><b>{syncContext?.company_id || "Não vinculada"}</b></div>
+                  <div className="saas-detail"><span>Filial</span><b>{syncContext?.branch_id || "Não vinculada"}</b></div>
+                  <div className="saas-detail"><span>Terminal</span><b>{syncContext?.terminal_id || "Não vinculado"}</b></div>
+                  <div className="saas-detail"><span>ID desta instalação</span><b>{syncContext?.installation_id || "Não definido"}</b></div>
+                  <div className="saas-actions"><button className="secondary" onClick={() => refreshCloudPanel().catch((e) => setCloudError(e.message))} disabled={cloudBusy || syncBusy}><RefreshCw size={15}/> Atualizar status</button><button className="primary" onClick={runCloudSync} disabled={!cloudStatus.authenticated || syncBusy}>{syncBusy ? "Sincronizando..." : "Sincronizar agora"}</button></div>
+                  <small className="saas-footnote">A sincronização só envia eventos quando a empresa, filial e terminal estiverem vinculados. Os dados locais permanecem disponíveis durante indisponibilidade da internet.</small>
+                </div>
+              </div>
+            </div>
+            <div className="saas-notice"><CheckCircle2 size={18}/><div><b>Arquitetura local-first</b><p>Vendas, estoque e operação continuam no SQLite deste computador. A conexão em nuvem é complementar; esta tela não altera nem migra automaticamente os dados históricos locais.</p></div></div>
           </section>
         )}
 

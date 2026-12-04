@@ -4,6 +4,7 @@ import fs from "node:fs";
 import Database from "better-sqlite3";
 import QRCode from "qrcode";
 import { openDatabase } from "./store";
+import { registerCloudAuthHandlers, uploadCloudEvents } from "./cloud-auth";
 import { buildPixPayload } from "./pix";
 import { buildCashDrawerCommand, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
 import {
@@ -131,12 +132,43 @@ function createWindow() {
   else mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
 }
 
+
+let cloudSyncInProgress = false;
+async function runCloudSyncOnce(): Promise<{accepted:number;failed:number;skipped?:string}> {
+  if (cloudSyncInProgress) return { accepted:0, failed:0, skipped:"already_running" };
+  cloudSyncInProgress = true;
+  try {
+    const context = db.getSyncContext() as {
+      company_id:string|null; branch_id:string|null; terminal_id:string|null;
+    };
+    if (!context?.company_id || !context.branch_id || !context.terminal_id) {
+      return { accepted:0, failed:0, skipped:"terminal_not_bound" };
+    }
+    const pending = db.listPendingSyncEvents(100,context.company_id,context.branch_id,context.terminal_id) as Array<{
+      id:string;client_event_id:string;company_id:string;branch_id:string;terminal_id:string|null;
+      entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;created_at:string;
+    }>;
+    if (!pending.length) return { accepted:0, failed:0 };
+    const result = await uploadCloudEvents(pending);
+    if (result.accepted.length) db.markSyncEventsSynced(result.accepted);
+    for (const failure of result.failed) db.markSyncEventFailed(failure.id,failure.message);
+    return { accepted:result.accepted.length, failed:result.failed.length };
+  } catch (error) {
+    return { accepted:0, failed:0, skipped:error instanceof Error ? error.message : "sync_failed" };
+  } finally {
+    cloudSyncInProgress = false;
+  }
+}
+
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   app.on("browser-window-created", (_event, window) => { window.removeMenu(); });
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
   db = openDatabase(databasePath);
   registerHandlers();
+  registerCloudAuthHandlers();
+  ipcMain.handle("sync:run-now", async (event) => { assertMainFrame(event); return runCloudSyncOnce(); });
+  setInterval(() => { void runCloudSyncOnce(); }, 30_000);
   createWindow();
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
@@ -231,6 +263,9 @@ function registerHandlers() {
     return { configured: true, payload, svg, pixKey: store.pix_key };
   });
   protectedHandle("audit:list", (_event, limit?:number) => db.listAuditLogs(limit));
+  protectedHandle("sync:context:get", () => db.getSyncContext());
+  protectedHandle("sync:context:set", (_event, context) => db.setSyncContext(context));
+  protectedHandle("sync:outbox:stats", () => db.getSyncOutboxStats());
   protectedHandle("printer:settings:get", () => readPrinterSettings());
   protectedHandle("printer:settings:save", (_event, input:Partial<PrinterSettings>) => writePrinterSettings(input));
   protectedHandle("printer:list", async (event) => {

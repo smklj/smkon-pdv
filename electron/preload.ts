@@ -6,6 +6,11 @@ contextBridge.exposeInMainWorld("smkon", {
   setupAdmin: (name:string,pin:string) => ipcRenderer.invoke("auth:setup-admin",name,pin),
   login: (pin:string) => ipcRenderer.invoke("auth:login",pin),
   logout: () => ipcRenderer.invoke("auth:logout"),
+  cloudAuthStatus: () => ipcRenderer.invoke("cloud-auth:status"),
+  cloudSignIn: (email:string,password:string) => ipcRenderer.invoke("cloud-auth:sign-in",email,password),
+  cloudSignUp: (email:string,password:string) => ipcRenderer.invoke("cloud-auth:sign-up",email,password),
+  cloudBootstrapCompany: (input: {legalName:string;tradeName:string;branchName:string;branchCode:string;terminalName:string}) => ipcRenderer.invoke("cloud-auth:bootstrap-company",input),
+  cloudSignOut: () => ipcRenderer.invoke("cloud-auth:sign-out"),
   listOperators: () => ipcRenderer.invoke("operators:list"),
   createOperator: (name:string,pin:string,role:"admin"|"operator") => ipcRenderer.invoke("operators:create",name,pin,role),
   setOperatorActive: (id:string,active:boolean) => ipcRenderer.invoke("operators:set-active",id,active),
@@ -69,6 +74,10 @@ contextBridge.exposeInMainWorld("smkon", {
   listCashMovements: () => ipcRenderer.invoke("cash:movements"),
   cashMovement: (type:string,amount:number,reason:string) => ipcRenderer.invoke("cash:movement",type,amount,reason),
   listAuditLogs: (limit?:number) => ipcRenderer.invoke("audit:list", limit),
+  getSyncContext: () => ipcRenderer.invoke("sync:context:get"),
+  setSyncContext: (context: {companyId:string;branchId:string;terminalId:string;installationId:string}) => ipcRenderer.invoke("sync:context:set",context),
+  getSyncOutboxStats: () => ipcRenderer.invoke("sync:outbox:stats"),
+  runCloudSyncNow: () => ipcRenderer.invoke("sync:run-now"),
   backupDatabase: () => ipcRenderer.invoke("database:backup"),
   restoreDatabase: () => ipcRenderer.invoke("database:restore")
 });

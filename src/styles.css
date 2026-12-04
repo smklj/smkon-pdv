@@ -414,3 +414,31 @@ tbody tr:hover{background:#fafbfd}
 /* Identidade oficial SMKON — logos fornecidas pelo projeto. */
 .auth-logo{display:block;width:min(100%,260px);height:auto;max-height:150px;object-fit:contain;align-self:center;margin:0 auto 18px}
 .brand-logo{display:block;width:46px;height:46px;object-fit:contain;flex-shrink:0;border-radius:10px}
+
+
+/* SaaS Cloud workspace */
+.saas-page{max-width:1450px}.saas-intro{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;margin:4px 0 24px}.saas-intro h2{font:800 25px Manrope;margin:7px 0 6px;color:var(--ink)}.saas-intro p{max-width:650px;color:var(--muted);font-size:12px;line-height:1.7;margin:0}.saas-status{display:flex;align-items:center;gap:9px;border:1px solid var(--line);border-radius:30px;padding:10px 14px;font-size:11px;font-weight:700;background:#fff}.saas-status.is-connected{color:#16734f;background:#effaf4;border-color:#ccebd9}.saas-status.is-disconnected{color:#8b5b18;background:#fff8eb;border-color:#f1dfbd}.saas-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:17px}.saas-metric{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px 20px;display:flex;flex-direction:column;gap:6px}.saas-metric span,.saas-detail span{font-size:11px;color:var(--muted)}.saas-metric b{font:800 25px Manrope;color:var(--ink)}.saas-metric small{font-size:10px;color:#8994a2}.saas-columns{display:grid;grid-template-columns:1fr 1fr;gap:16px}.saas-panel{background:#fff;border-color:var(--line);border-radius:12px}.saas-panel .panel-head{border-color:var(--line);padding:19px 21px}.saas-panel .panel-head h3{font-size:14px;color:var(--ink)}.saas-panel .panel-head p{color:var(--muted)}.saas-panel .panel-head>svg{color:#426b9a}.saas-panel-body{padding:20px;display:grid;gap:16px}.saas-login{display:grid;gap:13px}.saas-login p{font-size:11px;line-height:1.6;color:var(--muted);margin:0}.saas-login label{display:grid;gap:7px;font-size:11px;font-weight:650;color:#526071}.saas-login input{height:42px;border:1px solid var(--line);border-radius:8px;background:#fbfcfd;padding:0 12px;color:var(--ink);outline:none}.saas-login input:focus{border-color:#7894b4;box-shadow:0 0 0 3px #426b9a18}.saas-login .primary{min-height:42px;background:#203c5d;border-color:#203c5d;color:#fff}.saas-login small,.saas-footnote{font-size:10px;color:#8a96a5;line-height:1.6}.saas-account{display:flex;align-items:center;gap:12px;padding:13px;border:1px solid #dcebe2;background:#f5fbf7;border-radius:10px}.saas-account-avatar{width:38px;height:38px;border-radius:11px;background:#dcece2;color:#236044;display:grid;place-items:center;font-weight:800;font-size:12px}.saas-account>div:nth-child(2){flex:1;min-width:0}.saas-account b,.saas-account span{display:block;overflow-wrap:anywhere}.saas-account b{font-size:12px;color:var(--ink)}.saas-account span{font-size:10px;color:var(--muted);margin-top:3px}.saas-account>svg{color:#16845b}.saas-detail{display:grid;gap:5px;padding-bottom:11px;border-bottom:1px solid #edf0f3}.saas-detail b{font-size:10px;color:#526071;overflow-wrap:anywhere;font-family:ui-monospace,monospace}.saas-actions{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.saas-actions .primary{background:#203c5d;border-color:#203c5d;color:#fff}.saas-notice{display:flex;align-items:flex-start;gap:12px;margin-top:16px;padding:17px 19px;background:#edf4fa;border:1px solid #dbe7f1;border-radius:11px;color:#315b82}.saas-notice>svg{flex-shrink:0}.saas-notice b{font-size:12px}.saas-notice p{margin:5px 0 0;color:#61768b;font-size:11px;line-height:1.6}@media(max-width:900px){.saas-columns{grid-template-columns:1fr}.saas-metrics{grid-template-columns:1fr}.saas-intro{flex-direction:column}}
+
+
+/* Guided first-run SaaS onboarding */
+.saas-onboarding{background:#fff;border:1px solid var(--line);border-radius:13px;padding:22px;margin:0 0 18px;display:grid;gap:18px}
+.saas-onboarding-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.saas-onboarding-heading h3{display:flex;align-items:center;gap:8px;margin:6px 0;font:750 16px Manrope;color:var(--ink)}
+.saas-onboarding-heading p{margin:0;color:var(--muted);font-size:11px;line-height:1.65;max-width:680px}
+.saas-onboarding-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
+.saas-onboarding-grid label{display:grid;gap:7px;color:#526071;font-size:11px;font-weight:650}
+.saas-onboarding-grid input{height:41px;min-width:0;border:1px solid var(--line);border-radius:8px;padding:0 11px;background:#fbfcfd;color:var(--ink);outline:none}
+.saas-onboarding-grid input:focus{border-color:#7894b4;box-shadow:0 0 0 3px #426b9a18}
+.saas-mode-switch{display:flex;gap:6px;padding:4px;background:#f1f4f7;border-radius:9px;width:max-content}
+.saas-mode-switch button{border:0;background:transparent;color:#687587;padding:8px 13px;border-radius:7px;font-size:11px;font-weight:650;cursor:pointer}
+.saas-mode-switch button.active{background:#fff;color:#203c5d;box-shadow:0 1px 3px #17283a18}
+.saas-onboarding .primary{display:flex;align-items:center;justify-content:center;gap:8px;min-height:42px;background:#203c5d;border-color:#203c5d;color:#fff;width:max-content;padding:0 17px}
+.saas-onboarding .secondary{min-height:34px}
+.saas-tenant-form{padding-top:8px}
+.saas-onboarding-complete{display:flex;align-items:center;gap:13px;border:1px solid #ccebd9;background:#f2faf5;color:#18714d;padding:15px;border-radius:10px}
+.saas-onboarding-complete>div{flex:1;min-width:0}
+.saas-onboarding-complete b{font-size:12px}
+.saas-onboarding-complete p{margin:4px 0;color:#557766;font-size:11px}
+.saas-onboarding-complete small{font-size:10px;color:#688273;overflow-wrap:anywhere}
+.saas-inline-success{padding:10px 12px;background:#effaf4;border:1px solid #d2ebdc;border-radius:8px;color:#236b48;font-size:11px;line-height:1.5}
+@media(max-width:700px){.saas-onboarding-grid{grid-template-columns:1fr}.saas-onboarding-heading{flex-direction:column}.saas-onboarding .primary{width:100%}}

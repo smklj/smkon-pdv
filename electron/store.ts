@@ -198,7 +198,36 @@ export function openDatabase(filename: string) {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
   `);
-  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_context (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      company_id TEXT,
+      branch_id TEXT,
+      terminal_id TEXT,
+      installation_id TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT OR IGNORE INTO sync_context (id) VALUES (1);
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+      id TEXT PRIMARY KEY,
+      client_event_id TEXT NOT NULL UNIQUE,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      terminal_id TEXT,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      operation TEXT NOT NULL CHECK(operation IN ('upsert','delete')),
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_error TEXT,
+      synced_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending
+      ON sync_outbox(synced_at,next_attempt_at,created_at);
+  `);
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_installment_payments_installment_date ON installment_payments(installment_id,payment_date)");
   db.exec(`INSERT OR IGNORE INTO purchase_payables (id,purchase_id,due_date,total_amount,paid_amount,status)
@@ -289,6 +318,18 @@ export function openDatabase(filename: string) {
   const pinAlreadyUsed = (pin:string, excludeId?:string) => (db.prepare("SELECT id,pin_hash,pin_salt FROM operators").all() as any[])
     .some(row => row.id!==excludeId && timingSafeEqual(Buffer.from(pinDigest(pin,row.pin_salt),"hex"),Buffer.from(row.pin_hash,"hex")));
   const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,created_at:row.created_at}) : null;
+  const enqueueForCurrentTenant = (entityType:string,entityId:string,payload:unknown,operation:"upsert"|"delete"="upsert") => {
+    const context=db.prepare("SELECT company_id,branch_id,terminal_id FROM sync_context WHERE id=1").get() as
+      {company_id:string|null;branch_id:string|null;terminal_id:string|null}|undefined;
+    // Local-only operation until this installation is explicitly bound to a tenant.
+    if(!context?.company_id || !context.branch_id || !context.terminal_id) return null;
+    const clientEventId=randomUUID();
+    db.prepare(`INSERT INTO sync_outbox
+      (id,client_event_id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,payload_json)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(randomUUID(),clientEventId,context.company_id,context.branch_id,
+        context.terminal_id,entityType,entityId,operation,JSON.stringify(payload??{}));
+    return clientEventId;
+  };
 
   return {
     close: () => db.close(),
@@ -442,6 +483,9 @@ export function openDatabase(filename: string) {
           db.prepare(`INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)`)
             .run(randomUUID(),"purchase",id,"purchase.received",JSON.stringify({number,supplierId:supplier.id,productId:item.product.id,quantity:item.quantity,unitCost:item.unitCost,previousStock:oldStock,newStock}));
         }
+        enqueueForCurrentTenant("purchase",id,{id,number,total,supplierId:supplier.id,supplierName:supplier.name,
+          items:normalized.map(item=>({productId:item.product.id,productName:item.product.name,quantity:item.quantity,unitCost:item.unitCost,lineTotal:item.lineTotal})),
+          installments:finalInstallmentPlan,operator:{id:operator.id,name:operator.name}});
         return {id,number,total};
       });
       return tx();
@@ -465,6 +509,8 @@ export function openDatabase(filename: string) {
           .run(id, productId, movementType, movementQty, reason.trim());
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"product",productId,"stock.movement",JSON.stringify({movementType,quantity,reason:reason.trim(),before:product.stock,after:newStock,operator:operator?.name}));
+        enqueueForCurrentTenant("stock_movement",id,{id,productId,movementType,quantity:movementQty,reason:reason.trim(),before:product.stock,after:newStock,
+          operator:operator?{id:operator.id,name:operator.name}:null});
         return {success:true,stock:newStock};
       });
       return tx();
@@ -523,6 +569,8 @@ export function openDatabase(filename: string) {
           .run(cleanReason, saleId);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, operator: operator?.name }));
+        enqueueForCurrentTenant("sale",saleId,{event:"sale.cancelled",saleId,saleNumber:sale.number,reason:cleanReason,
+          total:sale.total,items:items.map(item=>({productId:item.product_id,quantity:item.quantity})),operator:operator?{id:operator.id,name:operator.name}:null});
         return { success: true, saleNumber: sale.number };
       });
       return tx();
@@ -626,6 +674,13 @@ export function openDatabase(filename: string) {
         }
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"sale",id,"sale.created",JSON.stringify({number,total,discountAmount:saleDiscount,paymentLabel,operator:operator.name,customer:customer?.name||null}));
+        const saleItems=normalizedItems.map(item=>({productId:item.productId,quantity:item.quantity,unitPrice:item.effectiveUnitPrice,
+          lineTotal:item.lineTotal,unitCost:item.unitCost,discountAmount:item.clampedDiscount,originalUnitPrice:item.originalPrice}));
+        enqueueForCurrentTenant("sale",id,{id,number,total,subtotal:itemsSubtotal,discountAmount:saleDiscount,paymentMethod:paymentLabel,
+          customerId:customer?.id??null,customerName:customer?.name??null,cashSessionId:activeCash.id,cashReceived,changeAmount,
+          items:saleItems,payments:payments.map(payment=>({method:payment.method,amount:payment.amount,cardBrand:payment.cardBrand??null,
+            installments:payment.installments??null,nsu:payment.nsu??null,externalId:payment.externalId??null,provider:payment.provider??null})),
+          operator:{id:operator.id,name:operator.name}});
         return { id, number, total, changeAmount };
       });
       return tx();
@@ -800,7 +855,9 @@ export function openDatabase(filename: string) {
       const tx=db.transaction(()=>{
         db.prepare("INSERT INTO cash_sessions (id,opening_amount,opened_by,opened_by_name) VALUES (?,?,?,?)").run(id, amount, operator.id, operator.name);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"cash_session",id,"cash.opened",JSON.stringify({openingAmount:amount,operator:operator.name}));
-        return db.prepare("SELECT * FROM cash_sessions WHERE id=?").get(id);
+        const session=db.prepare("SELECT * FROM cash_sessions WHERE id=?").get(id);
+        enqueueForCurrentTenant("cash_session",id,{event:"cash.opened",session,operator:{id:operator.id,name:operator.name}});
+        return session;
       });
       return tx();
     },
@@ -834,6 +891,9 @@ export function openDatabase(filename: string) {
           .run(randomUUID(),session.id,movementType,Math.round(amount*100)/100,reason.trim(),operator.id,operator.name);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"cash_session",session.id,`cash.${movementType}`,JSON.stringify({amount,reason:reason.trim(),operator:operator.name}));
+        const movementId=(db.prepare("SELECT id FROM cash_movements WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(session.id) as {id:string}).id;
+        enqueueForCurrentTenant("cash_movement",movementId,{id:movementId,sessionId:session.id,movementType,amount:Math.round(amount*100)/100,
+          reason:reason.trim(),operator:{id:operator.id,name:operator.name}});
         return {success:true};
       });
       return tx();
@@ -855,6 +915,8 @@ export function openDatabase(filename: string) {
           .run(counted,expected,difference,operator.id,operator.name,current.id);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"cash_session",current.id,"cash.closed",JSON.stringify({counted,expected,difference,operator:operator.name}));
+        enqueueForCurrentTenant("cash_session",current.id,{event:"cash.closed",sessionId:current.id,openingAmount:current.opening_amount,
+          expectedAmount:expected,closingAmount:counted,difference,operator:{id:operator.id,name:operator.name}});
         return { success:true, expected_amount:expected, closing_amount:counted, difference };
       });
       return tx();
@@ -899,6 +961,10 @@ export function openDatabase(filename: string) {
         db.prepare("UPDATE purchase_payables SET paid_amount=?,status=? WHERE id=?").run(parentPaid,parentStatus,installment.payable_id);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"purchase_payable",installment.payable_id,"payable.installment.payment",JSON.stringify({installmentId:input.installmentId,amount,method:input.method,paymentDate:input.paymentDate,balanceBefore:balance,balanceAfter:Math.round((balance-amount)*100)/100,operator:operator.name}));
+        const paymentId=(db.prepare("SELECT id FROM installment_payments WHERE installment_id=? ORDER BY rowid DESC LIMIT 1").get(input.installmentId) as {id:string}).id;
+        enqueueForCurrentTenant("payable_payment",paymentId,{id:paymentId,installmentId:input.installmentId,payableId:installment.payable_id,
+          amount,method:input.method.trim(),paymentDate:input.paymentDate,paidAmount:installmentPaid,status:installmentStatus,
+          operator:{id:operator.id,name:operator.name}});
         return {paidAmount:installmentPaid,balance:Math.round((Number(installment.total_amount)-installmentPaid)*100)/100,status:installmentStatus};
       });
       return tx();
@@ -1022,6 +1088,51 @@ export function openDatabase(filename: string) {
       const outstanding=db.prepare("SELECT COALESCE(SUM(total_amount-paid_amount),0) AS total FROM purchase_payables WHERE status!='paid'").get() as {total:number};
       return {fromDate,toDate,totalIncome:Math.round(totalIncome*100)/100,totalExpenses:Math.round(totalExpenses*100)/100,
         net:Math.round((totalIncome-totalExpenses)*100)/100,outstanding:Number(outstanding.total)||0,rows};
-    }
+    },
+
+    getSyncContext: () => db.prepare("SELECT company_id,branch_id,terminal_id,installation_id,updated_at FROM sync_context WHERE id=1").get(),
+    setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => {
+      if(!context?.companyId || !context.branchId || !context.terminalId || !context.installationId) {
+        throw new Error("Vínculo da empresa, filial e terminal incompleto.");
+      }
+      db.prepare(`UPDATE sync_context SET company_id=?,branch_id=?,terminal_id=?,installation_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=1`)
+        .run(context.companyId,context.branchId,context.terminalId,context.installationId);
+      return {success:true};
+    },
+    enqueueSyncEvent: (event:{companyId:string;branchId:string;terminalId?:string;entityType:string;entityId:string;operation:"upsert"|"delete";payload:unknown;clientEventId?:string}) => {
+      if(!event?.companyId || !event.branchId || !event.entityType || !event.entityId ||
+         !["upsert","delete"].includes(event.operation)) throw new Error("Evento de sincronização inválido.");
+      const id=randomUUID(), clientEventId=event.clientEventId||randomUUID();
+      db.prepare(`INSERT OR IGNORE INTO sync_outbox
+        (id,client_event_id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,payload_json)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(id,clientEventId,event.companyId,event.branchId,event.terminalId||null,
+          event.entityType,event.entityId,event.operation,JSON.stringify(event.payload??{}));
+      return {clientEventId};
+    },
+    listPendingSyncEvents: (limit=100,companyId?:string,branchId?:string,terminalId?:string) => {
+      if(!companyId || !branchId || !terminalId) return [];
+      return db.prepare(`SELECT id,client_event_id,company_id,branch_id,terminal_id,
+        entity_type,entity_id,operation,payload_json,created_at,attempts
+        FROM sync_outbox WHERE synced_at IS NULL AND next_attempt_at<=CURRENT_TIMESTAMP
+          AND company_id=? AND branch_id=? AND terminal_id=?
+        ORDER BY created_at,id LIMIT ?`).all(companyId,branchId,terminalId,Math.max(1,Math.min(500,Math.trunc(limit)||100)));
+    },
+    markSyncEventsSynced: (ids:string[]) => {
+      if(!Array.isArray(ids) || ids.length===0) return {updated:0};
+      const update=db.prepare("UPDATE sync_outbox SET synced_at=CURRENT_TIMESTAMP,last_error=NULL WHERE id=? AND synced_at IS NULL");
+      const tx=db.transaction((items:string[])=>items.reduce((count,id)=>count+update.run(id).changes,0));
+      return {updated:tx(ids.slice(0,500))};
+    },
+    markSyncEventFailed: (id:string,errorMessage:string) => {
+      if(!id) throw new Error("Identificador do evento ausente.");
+      db.prepare(`UPDATE sync_outbox SET attempts=attempts+1,
+        next_attempt_at=datetime('now', '+' || MIN(3600, 15 * (1 << MIN(attempts,8))) || ' seconds'),
+        last_error=? WHERE id=? AND synced_at IS NULL`).run(String(errorMessage||"Falha de sincronização").slice(0,1000),id);
+      return {success:true};
+    },
+    getSyncOutboxStats: () => db.prepare(`SELECT
+      SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END) AS pending,
+      SUM(CASE WHEN synced_at IS NOT NULL THEN 1 ELSE 0 END) AS synced
+      FROM sync_outbox`).get(),
   };
 }

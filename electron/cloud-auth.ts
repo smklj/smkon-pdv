@@ -1,0 +1,229 @@
+import { app, ipcMain, safeStorage } from "electron";
+import { createClient, type Session } from "@supabase/supabase-js";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+const SUPABASE_URL = "https://xupnslgygooozxfslaau.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_b4_a6fy2i-INkJN4ZGJWlw_BcvIl6yM";
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  auth: {
+    autoRefreshToken: true,
+    persistSession: false,
+    detectSessionInUrl: false,
+    flowType: "pkce"
+  }
+});
+
+let restoreAttempted = false;
+let restorePromise: Promise<void> | null = null;
+
+function sessionFilePath(): string {
+  return path.join(app.getPath("userData"), "cloud-session.dat");
+}
+
+function persistSession(session: Session | null): void {
+  const filename = sessionFilePath();
+  if (!session) {
+    try { fs.rmSync(filename, { force: true }); } catch { /* best effort */ }
+    return;
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error("O Windows não disponibilizou armazenamento criptografado para a sessão.");
+  }
+  const encrypted = safeStorage.encryptString(JSON.stringify({
+    access_token: session.access_token,
+    refresh_token: session.refresh_token
+  }));
+  const temporary = filename + ".tmp";
+  fs.writeFileSync(temporary, encrypted, { mode: 0o600 });
+  fs.renameSync(temporary, filename);
+}
+
+async function restoreSession(): Promise<void> {
+  if (restoreAttempted) return restorePromise || Promise.resolve();
+  restoreAttempted = true;
+  restorePromise = (async () => {
+    const filename = sessionFilePath();
+    if (!fs.existsSync(filename)) return;
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error("Não foi possível desbloquear a sessão salva com segurança.");
+    }
+    try {
+      const encrypted = fs.readFileSync(filename);
+      const stored = JSON.parse(safeStorage.decryptString(encrypted)) as {
+        access_token?: string;
+        refresh_token?: string;
+      };
+      if (!stored.access_token || !stored.refresh_token) throw new Error("Sessão local inválida.");
+      const { data, error } = await supabase.auth.setSession({
+        access_token: stored.access_token,
+        refresh_token: stored.refresh_token
+      });
+      if (error || !data.session) throw error || new Error("Sessão expirada.");
+      persistSession(data.session);
+    } catch {
+      // Preserve the encrypted refresh token when startup is offline; a later auth call can retry.
+    }
+  })();
+  return restorePromise;
+}
+
+supabase.auth.onAuthStateChange((_event, session) => {
+  try { persistSession(session); } catch { /* handlers report persistence failures */ }
+});
+
+function assertTrustedFrame(event: Electron.IpcMainInvokeEvent): void {
+  if (event.senderFrame !== event.sender.mainFrame) {
+    throw new Error("Origem IPC não autorizada.");
+  }
+}
+
+function installationId(): string {
+  const filename = path.join(app.getPath("userData"), "installation-id");
+  try {
+    const existing = fs.readFileSync(filename, "utf8").trim();
+    if (/^[0-9a-f-]{36}$/i.test(existing)) return existing;
+  } catch { /* create below */ }
+  const id = randomUUID();
+  fs.writeFileSync(filename, id, { encoding: "utf8", mode: 0o600 });
+  return id;
+}
+
+export function registerCloudAuthHandlers(): void {
+  ipcMain.handle("cloud-auth:status", async (event) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    const { data } = await supabase.auth.getUser();
+    return { configured: true, authenticated: Boolean(data.user), user: data.user ? {
+      id: data.user.id, email: data.user.email ?? null
+    } : null };
+  });
+
+  ipcMain.handle("cloud-auth:sign-in", async (event, email: string, password: string) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        typeof password !== "string" || password.length < 8 || password.length > 256) {
+      throw new Error("Informe um e-mail válido e uma senha de 8 a 256 caracteres.");
+    }
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(), password
+    });
+    if (error || !data.session || !data.user) {
+      throw new Error(error?.message || "Não foi possível autenticar a conta.");
+    }
+    try {
+      persistSession(data.session);
+    } catch (persistError) {
+      await supabase.auth.signOut();
+      throw persistError;
+    }
+    return { id: data.user.id, email: data.user.email ?? null };
+  });
+
+
+  ipcMain.handle("cloud-auth:sign-up", async (event, email: string, password: string) => {
+    assertTrustedFrame(event);
+    if (typeof email !== "string" || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) ||
+        typeof password !== "string" || password.length < 10 || password.length > 128) {
+      throw new Error("Informe um e-mail válido e uma senha de 10 a 128 caracteres.");
+    }
+    const { data, error } = await supabase.auth.signUp({ email: email.trim().toLowerCase(), password });
+    if (error) throw new Error(error.message);
+    if (!data.user) throw new Error("Não foi possível criar a conta.");
+    if (data.session) persistSession(data.session);
+    return { id: data.user.id, email: data.user.email ?? null, confirmationRequired: !data.session };
+  });
+
+  ipcMain.handle("cloud-auth:bootstrap-company", async (event, input: {
+    legalName: string; tradeName: string; branchName: string; branchCode: string; terminalName: string;
+  }) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData.user) throw new Error("Entre na conta SMKON antes de cadastrar a empresa.");
+    const clean = {
+      legal_name: String(input?.legalName || "").trim().slice(0, 160),
+      trade_name: String(input?.tradeName || "").trim().slice(0, 120),
+      branch_name: String(input?.branchName || "").trim().slice(0, 100),
+      branch_code: String(input?.branchCode || "MATRIZ").trim().toUpperCase().slice(0, 20),
+      terminal_name: String(input?.terminalName || "Terminal 01").trim().slice(0, 80),
+      installation_id: installationId()
+    };
+    if (clean.legal_name.length < 2 || clean.trade_name.length < 2 || clean.branch_name.length < 2 || clean.terminal_name.length < 2) {
+      throw new Error("Preencha razão social, nome fantasia, filial e identificação do terminal.");
+    }
+    const { data, error } = await supabase.rpc("bootstrap_company_with_terminal", {
+      p_legal_name: clean.legal_name,
+      p_trade_name: clean.trade_name,
+      p_branch_name: clean.branch_name,
+      p_branch_code: clean.branch_code || "MATRIZ",
+      p_terminal_name: clean.terminal_name,
+      p_installation_id: clean.installation_id,
+      p_app_version: app.getVersion()
+    });
+    if (error) throw new Error(error.message);
+    const result = data as { company_id: string; branch_id: string; terminal_id: string };
+    if (!result?.company_id || !result.branch_id || !result.terminal_id) throw new Error("O servidor não retornou os identificadores da empresa, filial e terminal.");
+    return { ...result, installation_id: clean.installation_id };
+  });
+
+  ipcMain.handle("cloud-auth:sign-out", async (event) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    const { error } = await supabase.auth.signOut();
+    persistSession(null);
+    if (error) throw new Error(error.message);
+    return { success: true };
+  });
+}
+
+
+export type PendingCloudEvent = {
+  id: string;
+  client_event_id: string;
+  company_id: string;
+  branch_id: string;
+  terminal_id: string | null;
+  entity_type: string;
+  entity_id: string;
+  operation: "upsert" | "delete";
+  payload_json: string;
+  created_at: string;
+};
+
+export async function uploadCloudEvents(events: PendingCloudEvent[]): Promise<{
+  accepted: string[];
+  failed: Array<{ id: string; message: string }>;
+}> {
+  await restoreSession();
+  const { data: userData, error: userError } = await supabase.auth.getUser();
+  if (userError || !userData.user) throw new Error("Autenticação SaaS necessária para sincronizar.");
+
+  const accepted: string[] = [];
+  const failed: Array<{ id: string; message: string }> = [];
+  for (const event of events.slice(0, 100)) {
+    try {
+      const payload = JSON.parse(event.payload_json || "{}");
+      const { error } = await supabase.from("sync_events").insert({
+        company_id: event.company_id,
+        branch_id: event.branch_id,
+        terminal_id: event.terminal_id,
+        entity_type: event.entity_type,
+        entity_id: event.entity_id,
+        operation: event.operation,
+        payload,
+        client_event_id: event.client_event_id,
+        client_created_at: new Date(event.created_at + "Z").toISOString()
+      });
+      // A duplicate client_event_id means this exact event was already accepted by the server.
+      if (error && error.code !== "23505") throw new Error(error.message);
+      accepted.push(event.id);
+    } catch (error) {
+      failed.push({ id: event.id, message: error instanceof Error ? error.message : "Falha desconhecida" });
+    }
+  }
+  return { accepted, failed };
+}
