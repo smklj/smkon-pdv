@@ -2,6 +2,7 @@ import { app, ipcMain, safeStorage } from "electron";
 import { createClient, type Session } from "@supabase/supabase-js";
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 const SUPABASE_URL = "https://xupnslgygooozxfslaau.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_b4_a6fy2i-INkJN4ZGJWlw_BcvIl6yM";
@@ -79,6 +80,17 @@ function assertTrustedFrame(event: Electron.IpcMainInvokeEvent): void {
   }
 }
 
+function installationId(): string {
+  const filename = path.join(app.getPath("userData"), "installation-id");
+  try {
+    const existing = fs.readFileSync(filename, "utf8").trim();
+    if (/^[0-9a-f-]{36}$/i.test(existing)) return existing;
+  } catch { /* create below */ }
+  const id = randomUUID();
+  fs.writeFileSync(filename, id, { encoding: "utf8", mode: 0o600 });
+  return id;
+}
+
 export function registerCloudAuthHandlers(): void {
   ipcMain.handle("cloud-auth:status", async (event) => {
     assertTrustedFrame(event);
@@ -109,6 +121,53 @@ export function registerCloudAuthHandlers(): void {
       throw persistError;
     }
     return { id: data.user.id, email: data.user.email ?? null };
+  });
+
+
+  ipcMain.handle("cloud-auth:sign-up", async (event, email: string, password: string) => {
+    assertTrustedFrame(event);
+    if (typeof email !== "string" || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) ||
+        typeof password !== "string" || password.length < 10 || password.length > 128) {
+      throw new Error("Informe um e-mail válido e uma senha de 10 a 128 caracteres.");
+    }
+    const { data, error } = await supabase.auth.signUp({ email: email.trim().toLowerCase(), password });
+    if (error) throw new Error(error.message);
+    if (!data.user) throw new Error("Não foi possível criar a conta.");
+    if (data.session) persistSession(data.session);
+    return { id: data.user.id, email: data.user.email ?? null, confirmationRequired: !data.session };
+  });
+
+  ipcMain.handle("cloud-auth:bootstrap-company", async (event, input: {
+    legalName: string; tradeName: string; branchName: string; branchCode: string; terminalName: string;
+  }) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData.user) throw new Error("Entre na conta SMKON antes de cadastrar a empresa.");
+    const clean = {
+      legal_name: String(input?.legalName || "").trim().slice(0, 160),
+      trade_name: String(input?.tradeName || "").trim().slice(0, 120),
+      branch_name: String(input?.branchName || "").trim().slice(0, 100),
+      branch_code: String(input?.branchCode || "MATRIZ").trim().toUpperCase().slice(0, 20),
+      terminal_name: String(input?.terminalName || "Terminal 01").trim().slice(0, 80),
+      installation_id: installationId()
+    };
+    if (clean.legal_name.length < 2 || clean.trade_name.length < 2 || clean.branch_name.length < 2 || clean.terminal_name.length < 2) {
+      throw new Error("Preencha razão social, nome fantasia, filial e identificação do terminal.");
+    }
+    const { data, error } = await supabase.rpc("bootstrap_company_with_terminal", {
+      p_legal_name: clean.legal_name,
+      p_trade_name: clean.trade_name,
+      p_branch_name: clean.branch_name,
+      p_branch_code: clean.branch_code || "MATRIZ",
+      p_terminal_name: clean.terminal_name,
+      p_installation_id: clean.installation_id,
+      p_app_version: app.getVersion()
+    });
+    if (error) throw new Error(error.message);
+    const result = data as { company_id: string; branch_id: string; terminal_id: string };
+    if (!result?.company_id || !result.branch_id || !result.terminal_id) throw new Error("O servidor não retornou os identificadores da empresa, filial e terminal.");
+    return { ...result, installation_id: clean.installation_id };
   });
 
   ipcMain.handle("cloud-auth:sign-out", async (event) => {
