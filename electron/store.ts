@@ -198,7 +198,36 @@ export function openDatabase(filename: string) {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
   `);
-  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_context (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      company_id TEXT,
+      branch_id TEXT,
+      terminal_id TEXT,
+      installation_id TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT OR IGNORE INTO sync_context (id) VALUES (1);
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+      id TEXT PRIMARY KEY,
+      client_event_id TEXT NOT NULL UNIQUE,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      terminal_id TEXT,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      operation TEXT NOT NULL CHECK(operation IN ('upsert','delete')),
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_error TEXT,
+      synced_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending
+      ON sync_outbox(synced_at,next_attempt_at,created_at);
+  `);
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_installment_payments_installment_date ON installment_payments(installment_id,payment_date)");
   db.exec(`INSERT OR IGNORE INTO purchase_payables (id,purchase_id,due_date,total_amount,paid_amount,status)
@@ -1022,6 +1051,47 @@ export function openDatabase(filename: string) {
       const outstanding=db.prepare("SELECT COALESCE(SUM(total_amount-paid_amount),0) AS total FROM purchase_payables WHERE status!='paid'").get() as {total:number};
       return {fromDate,toDate,totalIncome:Math.round(totalIncome*100)/100,totalExpenses:Math.round(totalExpenses*100)/100,
         net:Math.round((totalIncome-totalExpenses)*100)/100,outstanding:Number(outstanding.total)||0,rows};
-    }
+    },
+
+    getSyncContext: () => db.prepare("SELECT company_id,branch_id,terminal_id,installation_id,updated_at FROM sync_context WHERE id=1").get(),
+    setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => {
+      if(!context?.companyId || !context.branchId || !context.terminalId || !context.installationId) {
+        throw new Error("Vínculo da empresa, filial e terminal incompleto.");
+      }
+      db.prepare(`UPDATE sync_context SET company_id=?,branch_id=?,terminal_id=?,installation_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=1`)
+        .run(context.companyId,context.branchId,context.terminalId,context.installationId);
+      return {success:true};
+    },
+    enqueueSyncEvent: (event:{companyId:string;branchId:string;terminalId?:string;entityType:string;entityId:string;operation:"upsert"|"delete";payload:unknown;clientEventId?:string}) => {
+      if(!event?.companyId || !event.branchId || !event.entityType || !event.entityId ||
+         !["upsert","delete"].includes(event.operation)) throw new Error("Evento de sincronização inválido.");
+      const id=randomUUID(), clientEventId=event.clientEventId||randomUUID();
+      db.prepare(`INSERT OR IGNORE INTO sync_outbox
+        (id,client_event_id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,payload_json)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(id,clientEventId,event.companyId,event.branchId,event.terminalId||null,
+          event.entityType,event.entityId,event.operation,JSON.stringify(event.payload??{}));
+      return {clientEventId};
+    },
+    listPendingSyncEvents: (limit=100) => db.prepare(`SELECT id,client_event_id,company_id,branch_id,terminal_id,
+      entity_type,entity_id,operation,payload_json,created_at,attempts
+      FROM sync_outbox WHERE synced_at IS NULL AND next_attempt_at<=CURRENT_TIMESTAMP
+      ORDER BY created_at,id LIMIT ?`).all(Math.max(1,Math.min(500,Math.trunc(limit)||100))),
+    markSyncEventsSynced: (ids:string[]) => {
+      if(!Array.isArray(ids) || ids.length===0) return {updated:0};
+      const update=db.prepare("UPDATE sync_outbox SET synced_at=CURRENT_TIMESTAMP,last_error=NULL WHERE id=? AND synced_at IS NULL");
+      const tx=db.transaction((items:string[])=>items.reduce((count,id)=>count+update.run(id).changes,0));
+      return {updated:tx(ids.slice(0,500))};
+    },
+    markSyncEventFailed: (id:string,errorMessage:string) => {
+      if(!id) throw new Error("Identificador do evento ausente.");
+      db.prepare(`UPDATE sync_outbox SET attempts=attempts+1,
+        next_attempt_at=datetime('now', '+' || MIN(3600, 15 * (1 << MIN(attempts,8))) || ' seconds'),
+        last_error=? WHERE id=? AND synced_at IS NULL`).run(String(errorMessage||"Falha de sincronização").slice(0,1000),id);
+      return {success:true};
+    },
+    getSyncOutboxStats: () => db.prepare(`SELECT
+      SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END) AS pending,
+      SUM(CASE WHEN synced_at IS NOT NULL THEN 1 ELSE 0 END) AS synced
+      FROM sync_outbox`).get(),
   };
 }
