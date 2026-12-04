@@ -28,8 +28,8 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build Windows NSIS installer
-        run: npm run dist:win
+      - name: Build Windows NSIS installer (without publishing a release)
+        run: npm run build && npx electron-builder --win nsis --publish never
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
