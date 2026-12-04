@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("smkon", {
   logout: () => ipcRenderer.invoke("auth:logout"),
   cloudAuthStatus: () => ipcRenderer.invoke("cloud-auth:status"),
   cloudSignIn: (email:string,password:string) => ipcRenderer.invoke("cloud-auth:sign-in",email,password),
+  cloudSignUp: (email:string,password:string) => ipcRenderer.invoke("cloud-auth:sign-up",email,password),
+  cloudBootstrapCompany: (input: {legalName:string;tradeName:string;branchName:string;branchCode:string;terminalName:string}) => ipcRenderer.invoke("cloud-auth:bootstrap-company",input),
   cloudSignOut: () => ipcRenderer.invoke("cloud-auth:sign-out"),
   listOperators: () => ipcRenderer.invoke("operators:list"),
   createOperator: (name:string,pin:string,role:"admin"|"operator") => ipcRenderer.invoke("operators:create",name,pin,role),
