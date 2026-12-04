@@ -20,6 +20,34 @@ import {
 } from "./components/PosModals";
 import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigViews";
 
+type BrandProps = { className?: string };
+
+function BrandMark({ className = "" }: BrandProps) {
+  return (
+    <svg className={className} viewBox="0 0 100 100" role="img" aria-label="SMKON">
+      <defs>
+        <linearGradient id="smkon-mark-gradient" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#263f60" />
+          <stop offset="100%" stopColor="#101b2b" />
+        </linearGradient>
+      </defs>
+      <rect x="3" y="3" width="94" height="94" rx="27" fill="url(#smkon-mark-gradient)" stroke="#7890aa" strokeOpacity=".34" strokeWidth="1.5" />
+      <path d="M18 26h64" stroke="#fff" strokeOpacity=".08" strokeWidth="1" />
+      <text x="50" y="61" textAnchor="middle" fill="#fff" fontFamily="Arial, sans-serif" fontSize="31" fontWeight="900" letterSpacing="-2">SMK</text>
+    </svg>
+  );
+}
+
+function BrandLogo({ className = "" }: BrandProps) {
+  return (
+    <div className={className} role="img" aria-label="SMKON">
+      <BrandMark className="auth-brand-symbol" />
+      <strong className="auth-brand-word">SMKON</strong>
+      <span className="auth-brand-caption">PDV · RETAIL SYSTEM</span>
+    </div>
+  );
+}
+
 type CartItem = { product: Product; quantity: number; discountAmount: number };
 
 function BarcodeGraphic({ value }: { value: string }) {
@@ -973,7 +1001,7 @@ export default function App() {
     return (
       <div className="auth-screen">
         <div className="auth-card">
-          <img className="auth-logo" src="/branding/logo_principal_transparente.png" alt="SMKON" />
+          <BrandLogo className="auth-logo" />
           <h1>SMKON PDV</h1>
           <p>Inicializando ambiente seguro...</p>
         </div>
@@ -985,7 +1013,7 @@ export default function App() {
     return (
       <div className="auth-screen">
         <form className="auth-card" onSubmit={setupRequired ? submitFirstAdmin : submitLogin}>
-          <img className="auth-logo" src="/branding/logo_principal_transparente.png" alt="SMKON" />
+          <BrandLogo className="auth-logo" />
           <h1>SMKON PDV</h1>
           <p>{setupRequired ? "Configure o administrador principal para proteger este terminal." : "Entre com seu PIN de operador para acessar o caixa."}</p>
           {setupRequired ? (
@@ -1026,7 +1054,7 @@ export default function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <img className="brand-logo" src="/branding/simbolo_transparente.png" alt="SMKON" />
+          <BrandMark className="brand-logo" />
           <div><b>{storeSettings?.store_name || "SMKON"}</b><span>PDV · RETAIL SYSTEM</span></div>
         </div>
         <div className="store-chip">
