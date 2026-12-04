@@ -40,9 +40,11 @@ Atualizado em 04/12/2026. Este documento distingue código já presente na branc
 - Leitura da fila limitada ao tenant/filial/terminal atualmente vinculados.
 - Envio autenticado para `public.sync_events` com `client_event_id` idempotente.
 - Dispatcher em segundo plano com intervalo de 30 segundos e acionamento manual IPC.
+- Eventos de venda criada/cancelada, compra recebida, movimentação de estoque, abertura/fechamento de caixa, suprimento/sangria e pagamento de parcela são adicionados à outbox dentro das respectivas transações SQLite quando a instalação já está vinculada a um tenant.
 
 **Pendente — bloqueador de produção**
-- Ligar a criação de eventos à mesma transação SQLite das gravações de vendas, cancelamentos, produtos, estoque, compras, parcelas, pagamentos, caixa e documentos fiscais.
+- Completar a cobertura de produtores: cadastro/edição de produtos, clientes, fornecedores, despesas e documentos fiscais ainda não estão todos ligados à outbox.
+- Revisar os eventos já conectados com testes reais de transação/rollback; a alteração foi feita por inspeção do código, ainda sem execução de testes no Windows.
 - Definir payloads versionados e estratégia de conflito por entidade.
 - Manter dados financeiros e fiscais append-only; correções devem gerar eventos compensatórios.
 - Implementar cursor de download e reconciliação do estado remoto.
