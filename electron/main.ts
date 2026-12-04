@@ -233,6 +233,9 @@ function registerHandlers() {
     return { configured: true, payload, svg, pixKey: store.pix_key };
   });
   protectedHandle("audit:list", (_event, limit?:number) => db.listAuditLogs(limit));
+  protectedHandle("sync:context:get", () => db.getSyncContext());
+  protectedHandle("sync:context:set", (_event, context) => db.setSyncContext(context));
+  protectedHandle("sync:outbox:stats", () => db.getSyncOutboxStats());
   protectedHandle("printer:settings:get", () => readPrinterSettings());
   protectedHandle("printer:settings:save", (_event, input:Partial<PrinterSettings>) => writePrinterSettings(input));
   protectedHandle("printer:list", async (event) => {
