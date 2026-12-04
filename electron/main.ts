@@ -144,7 +144,7 @@ async function runCloudSyncOnce(): Promise<{accepted:number;failed:number;skippe
     if (!context?.company_id || !context.branch_id || !context.terminal_id) {
       return { accepted:0, failed:0, skipped:"terminal_not_bound" };
     }
-    const pending = db.listPendingSyncEvents(100) as Array<{
+    const pending = db.listPendingSyncEvents(100,context.company_id,context.branch_id,context.terminal_id) as Array<{
       id:string;client_event_id:string;company_id:string;branch_id:string;terminal_id:string|null;
       entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;created_at:string;
     }>;
