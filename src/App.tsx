@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined,
   CircleDollarSign, ClipboardList, CreditCard, LayoutDashboard, Package,
   Plus, Search, Settings, ShoppingCart, Store, Wallet, X, Check, LogOut,
-  Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2
+  Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2,
+  Cloud, CloudOff, Users, ArrowRight, Bell, Bot, DollarSign, RotateCcw,
+  ShieldAlert, Sparkles, ClipboardCheck
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
 import type {
-  AuditLogEntry, CashSession, Customer, FiscalDocument, FiscalSettings, HeldSale,
+  AuditLogEntry, CashSession, CloudStatus, Customer, FiscalDocument, FiscalSettings, HeldSale,
   PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
   StoreSettings, Supplier
 } from "./types";
@@ -19,15 +21,24 @@ import {
   StockAdjustModal, SupplierModal, dateTime, money
 } from "./components/PosModals";
 import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigViews";
+import type { LabelSubTab } from "./labels/LabelModuleView";
+
+// Code splitting: secondary modules load on demand so POS startup stays fast
+const LabelModuleView = lazy(() => import("./labels/LabelModuleView").then((m) => ({ default: m.LabelModuleView })));
+const IntelligenceView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.IntelligenceView })));
+const AutopilotView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.AutopilotView })));
+const PricingView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.PricingView })));
+const ReturnsView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.ReturnsView })));
+const TasksView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.TasksView })));
+const InventoryCountView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.InventoryCountView })));
+const AuditAndApprovalsView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.AuditAndApprovalsView })));
+const CommissionsAndUnitsView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.CommissionsAndUnitsView })));
+const SmartAssistantDrawer = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.SmartAssistantDrawer })));
 
 type BrandProps = { className?: string };
 
 function BrandMark({ className = "" }: BrandProps) {
   return <img className={className} src="./branding/simbolo.webp" alt="Símbolo SMKON" />;
-}
-
-function BrandLogo({ className = "" }: BrandProps) {
-  return <img className={className} src="./branding/logo_principal.webp" alt="SMKON — Plataforma de Operação Digital" />;
 }
 
 type CartItem = { product: Product; quantity: number; discountAmount: number };
@@ -73,16 +84,16 @@ export default function App() {
   const [page, setPage] = useState("Visão geral");
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator" } | null>(null);
+  const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "manager" | "operator"; unit_id?: string | null } | null>(null);
   const [authPin, setAuthPin] = useState("");
   const [setupName, setSetupName] = useState("");
   const [setupPin, setSetupPin] = useState("");
   const [setupPinConfirm, setSetupPinConfirm] = useState("");
   const [authError, setAuthError] = useState("");
 
-  const [operators, setOperators] = useState<Array<{ id: string; name: string; role: "admin" | "operator"; active: number; created_at: string }>>([]);
+  const [operators, setOperators] = useState<Array<{ id: string; name: string; role: "admin" | "manager" | "operator"; active: number; created_at: string }>>([]);
   const [showOperatorForm, setShowOperatorForm] = useState(false);
-  const [operatorForm, setOperatorForm] = useState({ name: "", pin: "", role: "operator" as "admin" | "operator" });
+  const [operatorForm, setOperatorForm] = useState({ name: "", pin: "", role: "operator" as "admin" | "manager" | "operator" });
   const [pinResetTarget, setPinResetTarget] = useState<{ id: string; name: string } | null>(null);
   const [newOperatorPin, setNewOperatorPin] = useState("");
 
@@ -115,6 +126,9 @@ export default function App() {
     address: "", city: "São Paulo", pix_key: "", receipt_footer: "", low_stock_threshold: "5"
   });
   const [storeBusy, setStoreBusy] = useState(false);
+  const [pendingLabelsCount, setPendingLabelsCount] = useState(0);
+  const [labelNotifications, setLabelNotifications] = useState<Array<{ id: string; title: string; message: string; total_labels: number }>>([]);
+  const [labelInitialTab, setLabelInitialTab] = useState<LabelSubTab>("overview");
 
   // POS state
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -162,6 +176,7 @@ export default function App() {
   });
   const [payTokens, setPayTokens] = useState({ pix_token: "", tef_token: "" });
   const [payBusy, setPayBusy] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null);
 
   const [cardBrand, setCardBrand] = useState("");
   const [cardInstallments, setCardInstallments] = useState("1");
@@ -204,7 +219,7 @@ export default function App() {
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
-    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, pu, pa] = await Promise.all([
+    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, cl, pu, pa, pendLabels, lblNotifs] = await Promise.all([
       window.smkon.listProducts(),
       admin ? window.smkon.listAllProducts() : window.smkon.listProducts(),
       window.smkon.listSales(),
@@ -220,14 +235,19 @@ export default function App() {
       window.smkon.getFiscalSettings(),
       window.smkon.listFiscalDocuments(),
       window.smkon.getPaymentIntegrations(),
+      window.smkon.getCloudStatus(),
       admin ? window.smkon.listPurchases() : Promise.resolve([]),
-      admin ? window.smkon.listPayables() : Promise.resolve([])
+      admin ? window.smkon.listPayables() : Promise.resolve([]),
+      window.smkon.labelsListPendingItems({ status: "pending" }).catch(() => []),
+      window.smkon.labelsListNotifications(false).catch(() => [])
     ]);
     setProducts(p); setAllProducts(ap); setSales(s); setCash(c);
     setCustomers(cu); setSuppliers(su); setMovements(mv);
     setCashSummary(cs); setCashMovements(cm); setCashSessions(css);
     setHeldSales(hs); setStoreSettings(ss);
-    setFiscalSettings(fs); setFiscalDocuments(fd); setPayIntegrations(pi);
+    setFiscalSettings(fs); setFiscalDocuments(fd); setPayIntegrations(pi); setCloudStatus(cl);
+    setPendingLabelsCount(Array.isArray(pendLabels) ? pendLabels.reduce((sum: number, it: any) => sum + Number(it.quantity_to_print || 1), 0) : 0);
+    setLabelNotifications(Array.isArray(lblNotifs) ? lblNotifs : []);
     setStoreForm({
       store_name: ss.store_name || "SMKON",
       legal_name: ss.legal_name || "",
@@ -250,7 +270,14 @@ export default function App() {
     }).catch((e) => { setAuthError(e.message || "Falha ao iniciar autenticação."); setAuthReady(true); });
   }, []);
 
-  useEffect(() => { if (authUser) refresh().catch((e) => setNotice(e.message)); }, [authUser]);
+  useEffect(() => {
+    if (!authUser) return;
+    refresh().catch((e) => setNotice(e.message));
+    window.smkon.getRuntimeSettings().then((rt) => {
+      document.body.classList.remove("perf-economic", "perf-balanced", "perf-full");
+      document.body.classList.add(`perf-${rt?.effectiveProfile || "balanced"}`);
+    }).catch(() => {});
+  }, [authUser]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Operadores") window.smkon.listOperators().then(setOperators).catch((e) => setNotice(e.message)); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Financeiro") loadFinancialReport(); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
@@ -963,27 +990,52 @@ export default function App() {
     }
   }
 
-  const nav = [
-    { name: "Visão geral", icon: LayoutDashboard },
-    { name: "Frente de caixa", icon: ShoppingCart },
-    { name: "Produtos", icon: Package },
-    { name: "Estoque", icon: Boxes },
-    { name: "Clientes", icon: Store },
-    { name: "Fornecedores", icon: Package },
-    { name: "Compras", icon: ClipboardList },
-    { name: "Vendas", icon: ClipboardList },
-    { name: "Notas Fiscais", icon: FileCheck2 },
-    { name: "Financeiro", icon: Wallet },
-    { name: "Relatórios", icon: ChartNoAxesCombined },
-    { name: "Operadores", icon: Settings },
-    { name: "Configurações", icon: Settings }
+  const navGroups = [
+    {
+      label: "Operação",
+      items: [
+        { name: "Visão geral", icon: LayoutDashboard },
+        { name: "Frente de caixa", icon: ShoppingCart },
+        { name: "Vendas", icon: ClipboardList },
+        { name: "Trocas", icon: RotateCcw },
+        { name: "Tarefas", icon: CheckCircle2 },
+        { name: "Notas Fiscais", icon: FileCheck2 }
+      ]
+    },
+    {
+      label: "Catálogo & Estoque",
+      items: [
+        { name: "Produtos", icon: Package },
+        { name: "Etiquetas", icon: Tag },
+        { name: "Estoque", icon: Boxes },
+        { name: "Inventário", icon: ClipboardCheck },
+        { name: "Compras", icon: ClipboardList },
+        { name: "Clientes", icon: Users },
+        { name: "Fornecedores", icon: Store }
+      ]
+    },
+    {
+      label: "Inteligência & Gestão",
+      items: [
+        { name: "Autopilot", icon: Sparkles },
+        { name: "Inteligência", icon: ChartNoAxesCombined },
+        { name: "Precificação", icon: DollarSign },
+        { name: "Comissões", icon: Users },
+        { name: "Auditoria", icon: ShieldAlert },
+        { name: "Unidades", icon: Store },
+        { name: "Financeiro", icon: Wallet },
+        { name: "Relatórios", icon: ChartNoAxesCombined },
+        { name: "Operadores", icon: Settings },
+        { name: "Configurações", icon: Settings }
+      ]
+    }
   ];
 
   if (!authReady) {
     return (
       <div className="auth-screen">
         <div className="auth-card">
-          <BrandLogo className="auth-logo" />
+          <div className="auth-symbol-wrap"><BrandMark className="auth-symbol" /></div>
           <h1>SMKON PDV</h1>
           <p>Inicializando ambiente seguro...</p>
         </div>
@@ -995,7 +1047,7 @@ export default function App() {
     return (
       <div className="auth-screen">
         <form className="auth-card" onSubmit={setupRequired ? submitFirstAdmin : submitLogin}>
-          <BrandLogo className="auth-logo" />
+          <div className="auth-symbol-wrap"><BrandMark className="auth-symbol" /></div>
           <h1>SMKON PDV</h1>
           <p>{setupRequired ? "Configure o administrador principal para proteger este terminal." : "Entre com seu PIN de operador para acessar o caixa."}</p>
           {setupRequired ? (
@@ -1018,7 +1070,25 @@ export default function App() {
     );
   }
 
-  const visibleNav = nav.filter((item) => authUser.role === "admin" || ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Notas Fiscais", "Financeiro"].includes(item.name));
+  const operatorAllowed = new Set(["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Trocas", "Tarefas", "Produtos", "Etiquetas", "Inventário", "Comissões", "Autopilot", "Notas Fiscais"]);
+  const managerAllowed = new Set([
+    "Visão geral", "Frente de caixa", "Vendas", "Trocas", "Tarefas", "Notas Fiscais",
+    "Produtos", "Etiquetas", "Estoque", "Inventário", "Compras", "Clientes", "Fornecedores",
+    "Autopilot", "Inteligência", "Precificação", "Comissões", "Auditoria", "Relatórios"
+  ]);
+  const visibleGroups = navGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) =>
+        authUser.role === "admin" ||
+        (authUser.role === "manager" && managerAllowed.has(item.name)) ||
+        (authUser.role === "operator" && operatorAllowed.has(item.name))
+      )
+    }))
+    .filter((group) => group.items.length > 0);
+  const contingencyCount = fiscalDocuments.filter((d) => d.status === "contingency").length;
+  const lowStockCount = products.filter((p) => p.stock <= lowStockThreshold).length;
+  const overduePayablesCount = payables.filter((p) => p.status !== "paid" && p.due_date < localDateIso()).length;
   const filteredSales = sales.filter((s) => {
     if (salesStatusFilter !== "all" && s.status !== salesStatusFilter) return false;
     const term = salesSearch.trim().toLowerCase();
@@ -1044,17 +1114,38 @@ export default function App() {
           <div><b>{storeSettings?.store_name || "Minha loja"}</b><span>{storeSettings?.city || "Ambiente local"}</span></div>
           <span className="online-dot" />
         </div>
-        <div className="nav-label">MENU PRINCIPAL</div>
-        <nav>
-          {visibleNav.map((n) => (
-            <button key={n.name} className={`nav-item ${page === n.name ? "active" : ""}`} onClick={() => setPage(n.name)}>
-              <n.icon size={18} />
-              <span>{n.name}</span>
-              {n.name === "Frente de caixa" && cartCount > 0 && <em>{cartCount}</em>}
-            </button>
+        <div className="sidebar-nav-scroll">
+          {visibleGroups.map((group) => (
+            <div key={group.label} className="nav-group">
+              <div className="nav-label">{group.label}</div>
+              <nav>
+                {group.items.map((n) => (
+                  <button key={n.name} className={`nav-item ${page === n.name ? "active" : ""}`} onClick={() => setPage(n.name)}>
+                    <n.icon size={18} />
+                    <span>{n.name}</span>
+                    {n.name === "Frente de caixa" && cartCount > 0 && <em>{cartCount}</em>}
+                    {n.name === "Etiquetas" && pendingLabelsCount > 0 && <em className="warn-badge">{pendingLabelsCount}</em>}
+                    {n.name === "Notas Fiscais" && contingencyCount > 0 && <em className="warn-badge">{contingencyCount}</em>}
+                  </button>
+                ))}
+              </nav>
+            </div>
           ))}
-        </nav>
+        </div>
         <div className="sidebar-bottom">
+          <button
+            type="button"
+            className="cloud-mini"
+            onClick={() => { if (authUser.role === "admin") setPage("Configurações"); }}
+            title={cloudStatus?.syncEnabled ? "Sincronização na nuvem ativa" : "Operando localmente offline"}
+          >
+            {cloudStatus?.syncEnabled ? <Cloud size={14} style={{ color: "#117a51" }} /> : <CloudOff size={14} />}
+            <span>
+              {cloudStatus?.syncEnabled
+                ? `Sync ativo · ${cloudStatus.outbox.pending} pend.`
+                : "Modo local (offline)"}
+            </span>
+          </button>
           <div className="version">SMKON PDV <span>v2.8.2</span></div>
           <div className="user">
             <div className="avatar">{authUser.name.slice(0, 2).toUpperCase()}</div>
@@ -1069,9 +1160,21 @@ export default function App() {
           <div><span className="eyebrow">OPERAÇÃO COMERCIAL</span><h1>{page}</h1></div>
           <div className="top-actions">
             <button type="button" className="secondary" onClick={() => handleOpenCashDrawer("Abertura manual via barra superior")} title="Enviar pulso ESC/POS para abrir a gaveta de dinheiro">
-              <Wallet size={14} /> Abrir gaveta
+              <Wallet size={15} /> Abrir gaveta
             </button>
-            <div className="status"><span className={`online-dot ${cash ? "" : "offline-dot"}`} />{cash ? `Caixa aberto · ${money(cashSummary?.expected_amount ?? cash.opening_amount)}` : "Caixa fechado"}</div>
+            <button
+              type="button"
+              className={`cash-pill-btn ${cash ? "" : "closed"}`}
+              onClick={() => { setCashAmount(cash ? String(cashSummary?.expected_amount ?? cash.opening_amount) : "0"); setShowCash(true); }}
+              title={cash ? "Clique para fechar o caixa" : "Clique para abrir o caixa"}
+            >
+              <span className={`online-dot ${cash ? "" : "offline-dot"}`} />
+              {cash ? `Caixa aberto · ${money(cashSummary?.expected_amount ?? cash.opening_amount)}` : "Abrir caixa"}
+            </button>
+            <button className="icon-btn" title="Etiquetas pendentes" onClick={() => { setLabelInitialTab("pending"); setPage("Etiquetas"); }}>
+              <Bell size={18} />
+              {pendingLabelsCount > 0 && <span className="topbar-badge">{pendingLabelsCount}</span>}
+            </button>
             <button className="icon-btn" title={authUser.role === "admin" ? "Trilha de auditoria" : "Histórico de vendas"} onClick={openActivityModal}><Activity size={18} /></button>
             <div className="avatar">{authUser.name.slice(0, 2).toUpperCase()}</div>
           </div>
@@ -1082,14 +1185,56 @@ export default function App() {
         {page === "Visão geral" && (
           <section className="content">
             <div className="welcome">
-              <div><span className="eyebrow">PAINEL DE CONTROLE</span><h2>Bom dia, {authUser.name}. Vamos vender?</h2><p>Acompanhe a operação da sua loja em um só lugar.</p></div>
+              <div><span className="eyebrow">PAINEL DE CONTROLE</span><h2>Bom dia, {authUser.name}. Vamos vender?</h2><p>Acompanhe faturamento, caixa, alertas e estoque da sua loja em um só lugar.</p></div>
               <button className="primary" onClick={() => setPage("Frente de caixa")}><ShoppingCart size={17} /> Abrir frente de caixa</button>
             </div>
+            {(lowStockCount > 0 || contingencyCount > 0 || overduePayablesCount > 0 || pendingLabelsCount > 0) && (
+              <div className="alert-strip">
+                {pendingLabelsCount > 0 && (
+                  <button type="button" className="alert-card" onClick={() => { setLabelInitialTab("pending"); setPage("Etiquetas"); }}>
+                    <div>
+                      <b>{labelNotifications[0]?.title || "Etiquetas pendentes de impressão"}</b>
+                      <span>{labelNotifications[0]?.message || `Existem ${pendingLabelsCount} etiqueta(s) pendente(s) aguardando impressão.`}</span>
+                    </div>
+                    <ArrowRight size={16} />
+                  </button>
+                )}
+                {lowStockCount > 0 && (
+                  <button type="button" className="alert-card" onClick={() => setPage(authUser.role === "admin" ? "Estoque" : "Produtos")}>
+                    <div><b>{lowStockCount} produto(s) com estoque baixo</b><span>Saldo igual ou inferior a {lowStockThreshold} un.</span></div>
+                    <ArrowRight size={16} />
+                  </button>
+                )}
+                {contingencyCount > 0 && (
+                  <button type="button" className="alert-card" onClick={() => setPage("Notas Fiscais")}>
+                    <div><b>{contingencyCount} NFC-e em contingência</b><span>Pendente de retransmissão à SEFAZ</span></div>
+                    <ArrowRight size={16} />
+                  </button>
+                )}
+                {authUser.role === "admin" && overduePayablesCount > 0 && (
+                  <button type="button" className="alert-card" onClick={() => setPage("Financeiro")}>
+                    <div><b>{overduePayablesCount} parcela(s) vencida(s)</b><span>Contas a pagar de fornecedores</span></div>
+                    <ArrowRight size={16} />
+                  </button>
+                )}
+              </div>
+            )}
             <div className="stats">
-              <Stat icon={<CircleDollarSign />} label="Faturamento hoje" value={money(totalToday)} hint={`${todaySales.length} venda(s) concluída(s) hoje`} />
-              <Stat icon={<ShoppingCart />} label="Ticket médio hoje" value={money(avgTicketToday)} hint={`${sales.length} operações no histórico`} />
-              <Stat icon={<Package />} label="Produtos cadastrados" value={String(products.length)} hint={`${products.filter((p) => p.stock <= lowStockThreshold).length} abaixo do mínimo (${lowStockThreshold})`} />
-              <Stat icon={<Wallet />} label="Saldo esperado do caixa" value={cash ? money(cashSummary?.expected_amount ?? cash.opening_amount) : "Fechado"} hint={cash ? `Abertura ${money(cash.opening_amount)}` : "Abra o caixa para vender"} />
+              {authUser.role === "operator" ? (
+                <>
+                  <Stat icon={<ShoppingCart />} label="Minhas vendas hoje" value={String(todaySales.filter((s) => s.operator_id === authUser.id).length)} hint="Operações registradas por você" />
+                  <Stat icon={<Tag />} label="Etiquetas pendentes" value={String(pendingLabelsCount)} hint="Aguardando impressão" />
+                  <Stat icon={<Package />} label="Produtos ativos" value={String(products.length)} hint="Disponíveis para consulta" />
+                  <Stat icon={<CheckCircle2 />} label="Status do caixa" value={cash ? "Aberto" : "Fechado"} hint={cash ? "Pronto para vender" : "Abra o caixa"} />
+                </>
+              ) : (
+                <>
+                  <Stat icon={<CircleDollarSign />} label="Faturamento hoje" value={money(totalToday)} hint={`${todaySales.length} venda(s) concluída(s) hoje`} />
+                  <Stat icon={<ShoppingCart />} label="Ticket médio hoje" value={money(avgTicketToday)} hint={`${sales.length} operações no histórico`} />
+                  <Stat icon={<Package />} label="Produtos cadastrados" value={String(products.length)} hint={`${products.filter((p) => p.stock <= lowStockThreshold).length} abaixo do mínimo (${lowStockThreshold})`} />
+                  <Stat icon={<Wallet />} label="Saldo esperado do caixa" value={cash ? money(cashSummary?.expected_amount ?? cash.opening_amount) : "Fechado"} hint={cash ? `Abertura ${money(cash.opening_amount)}` : "Abra o caixa para vender"} />
+                </>
+              )}
             </div>
             <div className="dashboard-grid">
               <div className="panel">
@@ -1404,6 +1549,31 @@ export default function App() {
           </section>
         )}
 
+        {page === "Etiquetas" && (
+          <Suspense fallback={<div className="content"><div className="panel" style={{ padding: 24 }}>Carregando módulo de etiquetas...</div></div>}>
+            <LabelModuleView
+              products={allProducts.length ? allProducts : products}
+              store={storeSettings}
+              userRole={authUser.role === "operator" ? "operator" : "admin"}
+              initialTab={labelInitialTab}
+              onNotify={(msg) => setNotice(msg)}
+              onPendingCountChange={(cnt) => setPendingLabelsCount(cnt)}
+            />
+          </Suspense>
+        )}
+
+        <Suspense fallback={<div className="content"><div className="panel" style={{ padding: 24 }}>Carregando módulo...</div></div>}>
+          {page === "Inteligência" && (authUser.role === "admin" || authUser.role === "manager") && <IntelligenceView onNotify={setNotice} onNavigate={setPage} />}
+          {page === "Autopilot" && <AutopilotView onNotify={setNotice} onNavigate={setPage} />}
+          {page === "Precificação" && (authUser.role === "admin" || authUser.role === "manager") && <PricingView onNotify={setNotice} />}
+          {page === "Trocas" && <ReturnsView sales={sales} onNotify={setNotice} onDone={refresh} />}
+          {page === "Tarefas" && <TasksView userRole={authUser.role} onNotify={setNotice} />}
+          {page === "Inventário" && <InventoryCountView products={products} userRole={authUser.role} onNotify={setNotice} onDone={refresh} />}
+          {page === "Auditoria" && (authUser.role === "admin" || authUser.role === "manager") && <AuditAndApprovalsView onNotify={setNotice} />}
+          {page === "Comissões" && <CommissionsAndUnitsView userRole={authUser.role} mode="commissions" onNotify={setNotice} />}
+          {page === "Unidades" && authUser.role === "admin" && <CommissionsAndUnitsView userRole={authUser.role} mode="units" onNotify={setNotice} />}
+        </Suspense>
+
         {page === "Produtos" && (
           <section className="content">
             <div className="section-head">
@@ -1413,23 +1583,27 @@ export default function App() {
             <div className="searchbox compact"><Search size={18} /><input placeholder="Buscar produto..." value={search} onChange={(e) => setSearch(e.target.value)} /></div>
             <div className="panel table-wrap">
               <table>
-                <thead><tr><th>PRODUTO</th><th>SKU</th><th>CATEGORIA / VARIAÇÃO</th><th>ESTOQUE</th><th>PREÇO</th><th>STATUS</th><th>AÇÕES</th></tr></thead>
+                <thead><tr><th>PRODUTO</th><th>SKU / NCM</th><th>CATEGORIA / VARIAÇÃO</th><th>ESTOQUE</th><th className="right">PREÇO</th><th className="right">MARGEM</th><th>STATUS</th><th>AÇÕES</th></tr></thead>
                 <tbody>
-                  {allProducts.filter((p) => `${p.name} ${p.sku} ${p.barcode || ""}`.toLowerCase().includes(search.toLowerCase())).map((p) => (
-                    <tr key={p.id}>
-                      <td className="strong">{p.name}</td>
-                      <td>{p.sku}</td>
-                      <td>{p.category}<small>{[p.size, p.color].filter(Boolean).join(" · ") || "—"}</small></td>
-                      <td><span className={p.stock <= lowStockThreshold ? "warning" : ""}>{p.stock}</span></td>
-                      <td className="strong">{money(p.price)}</td>
-                      <td><span className={`pill ${p.active === 1 ? "pill-ok" : "pill-warn"}`}>{p.active === 1 ? "Ativo" : "Inativo"}</span></td>
-                      <td className="actions-cell">
-                        <button className="table-action print-action" onClick={() => { setLabelProduct(p); setLabelCopies("1"); }}>Etiqueta</button>
-                        <button className="table-action print-action" onClick={() => openProductEditor(p)}>Editar</button>
-                        <button className="table-action" onClick={() => toggleProduct(p)}>{p.active === 1 ? "Inativar" : "Reativar"}</button>
-                      </td>
-                    </tr>
-                  ))}
+                  {allProducts.filter((p) => `${p.name} ${p.sku} ${p.barcode || ""}`.toLowerCase().includes(search.toLowerCase())).map((p) => {
+                    const margin = p.price > 0 && p.cost > 0 ? Math.round(((p.price - p.cost) / p.price) * 1000) / 10 : null;
+                    return (
+                      <tr key={p.id}>
+                        <td className="strong">{p.name}</td>
+                        <td>{p.sku}<small>NCM {p.ncm || "61091000"}</small></td>
+                        <td>{p.category}<small>{[p.size, p.color].filter(Boolean).join(" · ") || "—"}</small></td>
+                        <td><span className={p.stock <= lowStockThreshold ? "warning" : ""}>{p.stock} {p.unit || "UN"}</span></td>
+                        <td className="right strong">{money(p.price)}</td>
+                        <td className="right">{margin !== null ? `${margin.toFixed(1)}%` : "—"}</td>
+                        <td><span className={`pill ${p.active === 1 ? "pill-ok" : "pill-warn"}`}>{p.active === 1 ? "Ativo" : "Inativo"}</span></td>
+                        <td className="actions-cell">
+                          <button className="table-action print-action" onClick={() => { setLabelProduct(p); setLabelCopies("1"); }}>Etiqueta</button>
+                          <button className="table-action print-action" onClick={() => openProductEditor(p)}>Editar</button>
+                          <button className="table-action" onClick={() => toggleProduct(p)}>{p.active === 1 ? "Inativar" : "Reativar"}</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1746,6 +1920,9 @@ export default function App() {
             setPayTokens={setPayTokens}
             payBusy={payBusy}
             onSavePayIntegrations={savePaymentIntegrationsConfig}
+            cloudStatus={cloudStatus}
+            onCloudRefresh={refresh}
+            onNotice={setNotice}
           />
         )}
 
@@ -1762,7 +1939,7 @@ export default function App() {
                   {operators.map((operator) => (
                     <tr key={operator.id}>
                       <td className="strong">{operator.name}</td>
-                      <td>{operator.role === "admin" ? "Administrador" : "Operador de caixa"}</td>
+                      <td>{operator.role === "admin" ? "Administrador" : operator.role === "manager" ? "Gerente" : "Funcionário"}</td>
                       <td><span className={`pill ${operator.active === 1 ? "pill-ok" : "pill-warn"}`}>{operator.active === 1 ? "Ativo" : "Inativo"}</span></td>
                       <td className="actions-cell"><button className="table-action print-action" onClick={() => resetOperatorPin(operator)}>Redefinir PIN</button><button className="table-action" onClick={() => toggleOperator(operator)}>{operator.active === 1 ? "Inativar" : "Reativar"}</button></td>
                     </tr>
@@ -2129,7 +2306,7 @@ export default function App() {
             <div className="modal-head"><div><h2>Novo usuário</h2><p>Crie um acesso individual para este terminal.</p></div><button type="button" className="icon-btn" onClick={() => setShowOperatorForm(false)}><X /></button></div>
             <label>Nome<input required autoFocus value={operatorForm.name} onChange={(e) => setOperatorForm({ ...operatorForm, name: e.target.value })} /></label>
             <label>PIN numérico (6 a 12 dígitos)<input required type="password" inputMode="numeric" minLength={6} maxLength={12} value={operatorForm.pin} onChange={(e) => setOperatorForm({ ...operatorForm, pin: e.target.value.replace(/\D/g, "") })} /></label>
-            <label>Perfil<select value={operatorForm.role} onChange={(e) => setOperatorForm({ ...operatorForm, role: e.target.value as "admin" | "operator" })}><option value="operator">Operador de caixa</option><option value="admin">Administrador</option></select></label>
+            <label>Perfil<select value={operatorForm.role} onChange={(e) => setOperatorForm({ ...operatorForm, role: e.target.value as "admin" | "manager" | "operator" })}><option value="operator">Funcionário (Operador)</option><option value="manager">Gerente de Unidade</option><option value="admin">Administrador</option></select></label>
             <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowOperatorForm(false)}>Cancelar</button><button className="primary">Criar usuário</button></div>
           </form>
         </div>
@@ -2200,9 +2377,11 @@ export default function App() {
         </div>
       )}
 
-      <button className="cash-fab" onClick={() => { setCashAmount(cash ? String(cashSummary?.expected_amount ?? cash.opening_amount) : "0"); setShowCash(true); }}>
-        <Wallet size={17} />{cash ? "Fechar caixa" : "Abrir caixa"}
-      </button>
+      {page !== "Frente de caixa" && (
+        <Suspense fallback={null}>
+          <SmartAssistantDrawer onNavigate={setPage} />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -2211,6 +2390,6 @@ function Stat({ icon, label, value, hint }: { icon: ReactNode; label: string; va
   return <div className="stat-card"><div className="stat-icon">{icon}</div><span>{label}</span><b>{value}</b><small>{hint}</small></div>;
 }
 
-function Empty({ text }: { text: string }) {
-  return <div className="empty"><ShoppingCart size={22} /><span>{text}</span></div>;
+function Empty({ text, icon }: { text: string; icon?: ReactNode }) {
+  return <div className="empty">{icon || <Package size={24} />}<span>{text}</span></div>;
 }

@@ -1,7 +1,19 @@
 import Database from "better-sqlite3";
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { ensureLabelSchema } from "./labels/schema";
+import { createLabelService } from "./labels/service";
+import {
+  getOperatorEffectivePermissions,
+  logAccessDenied,
+  migrateOperatorsForThreeRoles,
+  saveOperatorCustomPermissions,
+  type OperatorSession,
+  type UserRole
+} from "./platform/rbac";
+import { ensurePlatformSchema } from "./platform/schema";
+import { createPlatformServices } from "./platform/services";
 
-type ProductInput = { id?: string; name: string; sku: string; barcode?: string; category?: string; size?: string; color?: string; price: number; cost?: number; stock?: number; ncm?: string; cfop?: string; csosn?: string; unit?: string; origin?: string };
+type ProductInput = { id?: string; name: string; sku: string; barcode?: string; category?: string; size?: string; color?: string; reference?: string; brand?: string; description?: string; promo_price?: number | null; expiration_date?: string | null; price: number; cost?: number; stock?: number; ncm?: string; cfop?: string; csosn?: string; unit?: string; origin?: string };
 type SalePaymentInput = { method: string; amount: number; cardBrand?: string; installments?: number; nsu?: string; externalId?: string; provider?: string };
 type SaleInput = {
   items: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount?: number }>;
@@ -12,6 +24,7 @@ type SaleInput = {
   cashReceived?: number;
   notes?: string;
   total: number;
+  supervisorPin?: string;
 };
 type StoreSettingsInput = {
   store_name: string;
@@ -31,11 +44,14 @@ type HeldSaleInput = {
   discountAmount?: number;
   notes?: string;
 };
-type OperatorIdentity = { id:string; name:string; role:"admin"|"operator" };
+type OperatorIdentity = { id:string; name:string; role:UserRole; unit_id?:string|null };
 
 export function openDatabase(filename: string) {
   const db = new Database(filename);
   db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  db.pragma("temp_store = MEMORY");
+  db.pragma("cache_size = -16000");
   db.pragma("foreign_keys = ON");
   db.exec(`
     CREATE TABLE IF NOT EXISTS operators (
@@ -197,10 +213,45 @@ export function openDatabase(filename: string) {
       tef_device_id TEXT,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS cloud_context (
+      id TEXT PRIMARY KEY,
+      supabase_url TEXT,
+      supabase_anon_key TEXT,
+      company_id TEXT,
+      company_name TEXT,
+      branch_id TEXT,
+      branch_name TEXT,
+      terminal_id TEXT,
+      terminal_code TEXT,
+      installation_id TEXT NOT NULL,
+      sync_enabled INTEGER NOT NULL DEFAULT 0,
+      last_sync_at TEXT,
+      last_sync_error TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      terminal_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      operation TEXT NOT NULL CHECK(operation IN ('upsert','delete')),
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      payload_json TEXT NOT NULL,
+      occurred_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','processing','synced','failed')),
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_error TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      synced_at TEXT
+    );
   `);
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_installment_payments_installment_date ON installment_payments(installment_id,payment_date)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sync_outbox_status_next ON sync_outbox(status,next_attempt_at)");
   db.exec(`INSERT OR IGNORE INTO purchase_payables (id,purchase_id,due_date,total_amount,paid_amount,status)
     SELECT lower(hex(randomblob(16))),id,date(created_at),total,0,'open' FROM purchases`);
   db.exec(`INSERT OR IGNORE INTO payable_installments
@@ -257,6 +308,15 @@ export function openDatabase(filename: string) {
   }
   db.prepare("INSERT OR IGNORE INTO fiscal_settings (id) VALUES ('default')").run();
   db.prepare("INSERT OR IGNORE INTO payment_integrations (id) VALUES ('default')").run();
+  db.prepare("INSERT OR IGNORE INTO cloud_context (id, installation_id) VALUES ('default', ?)").run(randomUUID());
+
+  // Additive nullable tenant columns; pre-existing rows stay NULL until explicit onboarding.
+  for (const tbl of ["products", "customers", "suppliers", "sales", "cash_sessions", "purchases", "fiscal_documents"]) {
+    const cols = db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name: string }>;
+    for (const col of ["company_id", "branch_id", "terminal_id"]) {
+      if (!cols.some(c => c.name === col)) db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} TEXT`);
+    }
+  }
   const saleItemColumns = db.prepare("PRAGMA table_info(sale_items)").all() as Array<{ name:string }>;
   if (!saleItemColumns.some(column => column.name === "unit_cost")) {
     // Existing sales have no reliable historical cost. Keep NULL rather than inventing a past cost.
@@ -265,6 +325,11 @@ export function openDatabase(filename: string) {
   if (!saleItemColumns.some(column => column.name === "discount_amount")) {
     db.exec("ALTER TABLE sale_items ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0");
   }
+  ensureLabelSchema(db);
+  const labels = createLabelService(db);
+  migrateOperatorsForThreeRoles(db);
+  ensurePlatformSchema(db);
+  const platform = createPlatformServices(db);
   if (!saleItemColumns.some(column => column.name === "original_unit_price")) {
     db.exec("ALTER TABLE sale_items ADD COLUMN original_unit_price REAL");
   }
@@ -288,7 +353,43 @@ export function openDatabase(filename: string) {
   const validatePin = (pin:string) => /^\d{6,12}$/.test(pin);
   const pinAlreadyUsed = (pin:string, excludeId?:string) => (db.prepare("SELECT id,pin_hash,pin_salt FROM operators").all() as any[])
     .some(row => row.id!==excludeId && timingSafeEqual(Buffer.from(pinDigest(pin,row.pin_salt),"hex"),Buffer.from(row.pin_hash,"hex")));
-  const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,created_at:row.created_at}) : null;
+  const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,unit_id:row.unit_id ?? null,created_at:row.created_at}) : null;
+  const verifySupervisorPin = (pin: string) => {
+    if (!validatePin(pin)) return null;
+    const rows = db.prepare("SELECT * FROM operators WHERE active=1 AND role IN ('admin','manager')").all() as any[];
+    for (const row of rows) {
+      const candidate = Buffer.from(pinDigest(pin, row.pin_salt), "hex");
+      const expected = Buffer.from(row.pin_hash, "hex");
+      if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
+        return publicOperator(row) as OperatorIdentity;
+      }
+    }
+    return null;
+  };
+
+  const getBoundCloud = () => {
+    const ctx = db.prepare("SELECT * FROM cloud_context WHERE id='default'").get() as any;
+    if (!ctx || ctx.sync_enabled !== 1 || !ctx.company_id || !ctx.branch_id || !ctx.terminal_id) return null;
+    return ctx as { company_id: string; branch_id: string; terminal_id: string };
+  };
+
+  const enqueueSyncEvent = (entityType: string, entityId: string, operation: "upsert" | "delete", payload: unknown) => {
+    const bound = getBoundCloud();
+    if (!bound) return;
+    db.prepare(`INSERT INTO sync_outbox (id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,schema_version,payload_json,occurred_at,status,next_attempt_at)
+      VALUES (?,?,?,?,?,?,?,1,?,?, 'pending', datetime('now'))`)
+      .run(
+        randomUUID(),
+        bound.company_id,
+        bound.branch_id,
+        bound.terminal_id,
+        entityType,
+        entityId,
+        operation,
+        JSON.stringify(payload),
+        new Date().toISOString()
+      );
+  };
 
   return {
     close: () => db.close(),
@@ -320,11 +421,11 @@ export function openDatabase(filename: string) {
     },
     listOperators: () => db.prepare("SELECT id,name,role,active,created_at FROM operators ORDER BY role,name").all(),
     getOperatorSession: (id:string) => publicOperator(db.prepare("SELECT * FROM operators WHERE id=? AND active=1").get(id)),
-    createOperator: (name:string,pin:string,role:"admin"|"operator") => {
-      if (!name?.trim() || !validatePin(pin) || !["admin","operator"].includes(role)) throw new Error("Informe nome, PIN de 6 a 12 dígitos e perfil válido.");
+    createOperator: (name:string,pin:string,role:UserRole,unitId?:string|null) => {
+      if (!name?.trim() || !validatePin(pin) || !["admin","manager","operator"].includes(role)) throw new Error("Informe nome, PIN de 6 a 12 dígitos e perfil válido.");
       if(pinAlreadyUsed(pin)) throw new Error("Este PIN já está em uso. Escolha outro.");
       const salt=randomBytes(16).toString("hex"), id=randomUUID();
-      db.prepare("INSERT INTO operators (id,name,pin_hash,pin_salt,role) VALUES (?,?,?,?,?)").run(id,name.trim(),pinDigest(pin,salt),salt,role);
+      db.prepare("INSERT INTO operators (id,name,pin_hash,pin_salt,role,unit_id) VALUES (?,?,?,?,?,?)").run(id,name.trim(),pinDigest(pin,salt),salt,role,unitId||null);
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.created",JSON.stringify({name:name.trim(),role}));
       return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
     },
@@ -345,8 +446,22 @@ export function openDatabase(filename: string) {
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.pin_changed","{}");
       return {success:true};
     },
-    listProducts: () => db.prepare("SELECT * FROM products WHERE active=1 ORDER BY name").all(),
-    listAllProducts: () => db.prepare("SELECT * FROM products ORDER BY active DESC,name").all(),
+    listProducts: (operator?: OperatorIdentity) => {
+      const rows = db.prepare("SELECT * FROM products WHERE active=1 ORDER BY name").all() as any[];
+      if (operator) {
+        const perms = getOperatorEffectivePermissions(db, operator);
+        if (!perms.can_view_costs) return rows.map((r) => ({ ...r, cost: 0 }));
+      }
+      return rows;
+    },
+    listAllProducts: (operator?: OperatorIdentity) => {
+      const rows = db.prepare("SELECT * FROM products ORDER BY active DESC,name").all() as any[];
+      if (operator) {
+        const perms = getOperatorEffectivePermissions(db, operator);
+        if (!perms.can_view_costs) return rows.map((r) => ({ ...r, cost: 0 }));
+      }
+      return rows;
+    },
     listCustomers: () => db.prepare(`SELECT c.*,
       COALESCE(COUNT(CASE WHEN s.status='completed' THEN 1 END),0) AS sales_count,
       COALESCE(SUM(CASE WHEN s.status='completed' THEN s.total ELSE 0 END),0) AS total_spent
@@ -365,7 +480,9 @@ export function openDatabase(filename: string) {
       }
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"customer",id,existing?"customer.updated":"customer.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
-      return db.prepare("SELECT * FROM customers WHERE id=?").get(id);
+      const saved = db.prepare("SELECT * FROM customers WHERE id=?").get(id) as any;
+      enqueueSyncEvent("customer", id, "upsert", { id, name: saved.name, document: saved.document, phone: saved.phone, email: saved.email });
+      return saved;
     },
     listSuppliers: () => db.prepare("SELECT * FROM suppliers ORDER BY name").all(),
     saveSupplier: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}, operator?:OperatorIdentity) => {
@@ -381,7 +498,9 @@ export function openDatabase(filename: string) {
       }
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"supplier",id,existing?"supplier.updated":"supplier.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
-      return db.prepare("SELECT * FROM suppliers WHERE id=?").get(id);
+      const saved = db.prepare("SELECT * FROM suppliers WHERE id=?").get(id) as any;
+      enqueueSyncEvent("supplier", id, "upsert", { id, name: saved.name, document: saved.document, phone: saved.phone, email: saved.email });
+      return saved;
     },
     listPurchases: () => db.prepare(`SELECT id,number,supplier_id,supplier_name,total,status,operator_name,created_at
       FROM purchases ORDER BY number DESC LIMIT 300`).all(),
@@ -441,7 +560,18 @@ export function openDatabase(filename: string) {
             VALUES (?,?,?,?,?)`).run(randomUUID(),item.product.id,"entry",item.quantity,`Compra #${number} · ${supplier.name}`);
           db.prepare(`INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)`)
             .run(randomUUID(),"purchase",id,"purchase.received",JSON.stringify({number,supplierId:supplier.id,productId:item.product.id,quantity:item.quantity,unitCost:item.unitCost,previousStock:oldStock,newStock}));
+          labels.processStockEvent({
+            eventType: "STOCK_ENTRY_CONFIRMED",
+            sourceType: "purchase",
+            sourceId: id,
+            productId: item.product.id,
+            quantityReceived: item.quantity,
+            reason: `Compra #${number} · ${supplier.name}`,
+            userId: operator.id,
+            userName: operator.name
+          });
         }
+        enqueueSyncEvent("purchase", id, "upsert", { id, number, supplierId: supplier.id, supplierName: supplier.name, total, itemsCount: normalized.length, operator: operator.name });
         return {id,number,total};
       });
       return tx();
@@ -465,19 +595,50 @@ export function openDatabase(filename: string) {
           .run(id, productId, movementType, movementQty, reason.trim());
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"product",productId,"stock.movement",JSON.stringify({movementType,quantity,reason:reason.trim(),before:product.stock,after:newStock,operator:operator?.name}));
+        if (movementType === "entry" || (movementType === "adjustment" && newStock > product.stock)) {
+          const addedQty = movementType === "entry" ? quantity : (newStock - product.stock);
+          labels.processStockEvent({
+            eventType: "STOCK_QUANTITY_INCREASED",
+            sourceType: "stock_movement",
+            sourceId: id,
+            productId,
+            quantityReceived: addedQty,
+            reason: reason.trim(),
+            userId: operator?.id || null,
+            userName: operator?.name || null
+          });
+        }
+        enqueueSyncEvent("stock_movement", id, "upsert", { id, productId, movementType, quantity: movementQty, reason: reason.trim(), newStock });
         return {success:true,stock:newStock};
       });
       return tx();
     },
-    saveProduct: (p: ProductInput) => {
+    saveProduct: (p: ProductInput, operator?: OperatorIdentity) => {
+      if (operator) {
+        const perms = getOperatorEffectivePermissions(db, operator);
+        if (!perms.can_manage_products) {
+          logAccessDenied(db, operator, "products:save", "Usuário sem permissão para cadastrar/editar produtos.");
+          throw new Error("Seu perfil não tem permissão para cadastrar ou editar produtos.");
+        }
+      }
       if (!p.name?.trim() || !p.sku?.trim() || !Number.isFinite(p.price) || p.price < 0 ||
           !Number.isFinite(p.cost ?? 0) || (p.cost ?? 0) < 0 || !Number.isFinite(p.stock ?? 0) || (p.stock ?? 0) < 0) {
         throw new Error("Informe nome, SKU, preço, custo e estoque válidos.");
       }
       const id = p.id || randomUUID();
-      const existing = db.prepare("SELECT id,stock FROM products WHERE id=?").get(id) as {id:string;stock:number}|undefined;
+      const existing = db.prepare("SELECT id,stock,price,barcode,size,color FROM products WHERE id=?").get(id) as {id:string;stock:number;price:number;barcode:string|null;size:string|null;color:string|null}|undefined;
+      if (existing && operator && Number(existing.price) !== Number(p.price)) {
+        const perms = getOperatorEffectivePermissions(db, operator);
+        if (!perms.can_edit_prices) {
+          logAccessDenied(db, operator, "products:save", "Tentativa de alterar preço sem permissão.");
+          throw new Error("Seu perfil não tem permissão para alterar preços de produtos.");
+        }
+      }
       const values = { id, name:p.name.trim(), sku:p.sku.trim(), barcode:p.barcode?.trim() || null,
         category:p.category?.trim() || "Geral", size:p.size?.trim() || null, color:p.color?.trim() || null,
+        reference:p.reference?.trim() || null, brand:p.brand?.trim() || null, description:p.description?.trim() || null,
+        promo_price: p.promo_price !== undefined && p.promo_price !== null && Number.isFinite(Number(p.promo_price)) ? Number(p.promo_price) : null,
+        expiration_date: p.expiration_date?.trim() || null,
         ncm:(p.ncm || "61091000").replace(/\D/g,"").padStart(8,"0").slice(0,8),
         cfop:(p.cfop || "5102").replace(/\D/g,"").padStart(4,"0").slice(0,4),
         csosn:(p.csosn || "102").replace(/\D/g,"").slice(0,3) || "102",
@@ -486,14 +647,63 @@ export function openDatabase(filename: string) {
         price:p.price, cost:p.cost ?? 0, stock:existing ? existing.stock : (p.stock ?? 0) };
       if (existing) {
         db.prepare(`UPDATE products SET name=@name,sku=@sku,barcode=@barcode,category=@category,size=@size,
-          color=@color,ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock WHERE id=@id`).run(values);
+          color=@color,reference=@reference,brand=@brand,description=@description,promo_price=@promo_price,expiration_date=@expiration_date,
+          ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock,updated_at=CURRENT_TIMESTAMP WHERE id=@id`).run(values);
       } else {
-        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,ncm,cfop,csosn,unit,origin,price,cost,stock)
-          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
+        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,reference,brand,description,promo_price,expiration_date,ncm,cfop,csosn,unit,origin,price,cost,stock)
+          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@reference,@brand,@description,@promo_price,@expiration_date,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
       }
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"product",id,existing?"product.updated":"product.created",JSON.stringify({sku:values.sku,name:values.name}));
-      return db.prepare("SELECT * FROM products WHERE id=?").get(id);
+      const saved = db.prepare("SELECT * FROM products WHERE id=?").get(id) as any;
+      if (!existing) {
+        labels.processStockEvent({
+          eventType: (values.size || values.color) ? "PRODUCT_VARIANT_CREATED" : "PRODUCT_CREATED",
+          sourceType: "product",
+          sourceId: id,
+          productId: id,
+          quantityReceived: Math.max(1, Number(saved.stock || 1)),
+          userId: operator?.id || null,
+          userName: operator?.name || null
+        });
+      } else {
+        if (Number(existing.price) !== Number(saved.price)) {
+          labels.processStockEvent({
+            eventType: "PRODUCT_PRICE_UPDATED",
+            sourceType: "product",
+            sourceId: `${id}:price:${Date.now()}`,
+            productId: id,
+            oldPrice: Number(existing.price),
+            newPrice: Number(saved.price),
+            userId: operator?.id || null,
+            userName: operator?.name || null
+          });
+        }
+        if ((existing.barcode || null) !== (saved.barcode || null) && saved.barcode) {
+          labels.processStockEvent({
+            eventType: "PRODUCT_BARCODE_UPDATED",
+            sourceType: "product",
+            sourceId: `${id}:barcode:${Date.now()}`,
+            productId: id,
+            quantityReceived: Math.max(1, Number(saved.stock || 1)),
+            userId: operator?.id || null,
+            userName: operator?.name || null
+          });
+        }
+        if ((existing.size || null) !== (saved.size || null) || (existing.color || null) !== (saved.color || null)) {
+          labels.processStockEvent({
+            eventType: "PRODUCT_VARIANT_UPDATED",
+            sourceType: "product",
+            sourceId: `${id}:variant:${Date.now()}`,
+            productId: id,
+            quantityReceived: Math.max(1, Number(saved.stock || 1)),
+            userId: operator?.id || null,
+            userName: operator?.name || null
+          });
+        }
+      }
+      enqueueSyncEvent("product", id, "upsert", { id, name: saved.name, sku: saved.sku, barcode: saved.barcode, category: saved.category, price: saved.price, cost: saved.cost, stock: saved.stock, active: saved.active, ncm: saved.ncm, cfop: saved.cfop, csosn: saved.csosn });
+      return saved;
     },
     setProductActive: (id:string, active:boolean) => {
       const product = db.prepare("SELECT * FROM products WHERE id=?").get(id) as any;
@@ -501,18 +711,32 @@ export function openDatabase(filename: string) {
       db.prepare("UPDATE products SET active=? WHERE id=?").run(active?1:0,id);
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"product",id,active?"product.activated":"product.deactivated",JSON.stringify({sku:product.sku,name:product.name}));
+      enqueueSyncEvent("product", id, "upsert", { id, sku: product.sku, name: product.name, active: active ? 1 : 0 });
       return {success:true,active};
     },
     listSales: () => db.prepare("SELECT * FROM sales ORDER BY datetime(created_at) DESC LIMIT 200").all(),
     paymentTotals: () => db.prepare(`SELECT sp.method, SUM(sp.amount) AS total FROM sale_payments sp
       JOIN sales s ON s.id=sp.sale_id WHERE s.status='completed' GROUP BY sp.method ORDER BY sp.method`).all(),
-    cancelSale: (saleId: string, reason: string, operator?:OperatorIdentity) => {
+    cancelSale: (saleId: string, reason: string, operator?:OperatorIdentity, supervisorPin?: string) => {
       const cleanReason = String(reason || "").trim();
       if (!cleanReason) throw new Error("Informe o motivo do cancelamento.");
       const tx = db.transaction(() => {
         const sale = db.prepare("SELECT * FROM sales WHERE id=?").get(saleId) as any;
         if (!sale) throw new Error("Venda não encontrada.");
         if (sale.status !== "completed") throw new Error("Esta venda já foi cancelada ou não pode ser alterada.");
+        let approvedBy: OperatorIdentity | null = null;
+        if (operator && operator.role === "operator") {
+          const perms = getOperatorEffectivePermissions(db, operator);
+          const ageMinutes = (Date.now() - new Date(String(sale.created_at).replace(" ", "T") + "Z").getTime()) / 60000;
+          const withinLimit = perms.can_cancel_sales && Number(sale.total) <= perms.max_cancel_amount && ageMinutes <= perms.cancel_window_minutes;
+          if (!withinLimit) {
+            approvedBy = supervisorPin ? verifySupervisorPin(supervisorPin) : null;
+            if (!approvedBy) {
+              logAccessDenied(db, operator, "sales:cancel", "Cancelamento fora do limite sem autorização de gerente/admin.");
+              throw new Error("Cancelamento fora do limite do operador. Informe o PIN de um Gerente ou Administrador.");
+            }
+          }
+        }
         const items = db.prepare("SELECT product_id, quantity FROM sale_items WHERE sale_id=?").all(saleId) as Array<{product_id:string;quantity:number}>;
         for (const item of items) {
           db.prepare("UPDATE products SET stock=stock+? WHERE id=?").run(item.quantity, item.product_id);
@@ -521,8 +745,10 @@ export function openDatabase(filename: string) {
         }
         db.prepare("UPDATE sales SET status='cancelled', cancellation_reason=?, cancelled_at=CURRENT_TIMESTAMP WHERE id=?")
           .run(cleanReason, saleId);
+        db.prepare("UPDATE commission_entries SET status='cancelled' WHERE sale_id=?").run(saleId);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-          .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, operator: operator?.name }));
+          .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, operator: operator?.name, approvedBy: approvedBy?.name || null }));
+        enqueueSyncEvent("sale_cancellation", saleId, "upsert", { saleId, saleNumber: sale.number, total: sale.total, reason: cleanReason, operator: operator?.name || null });
         return { success: true, saleNumber: sale.number };
       });
       return tx();
@@ -595,6 +821,19 @@ export function openDatabase(filename: string) {
         }
         itemsSubtotal = Math.round(itemsSubtotal * 100) / 100;
         if (saleDiscount > itemsSubtotal + 0.001) throw new Error("O desconto geral não pode ser maior que o subtotal dos itens.");
+        const totalDiscounts = saleDiscount + normalizedItems.reduce((s, i) => s + i.clampedDiscount, 0);
+        const grossTotal = itemsSubtotal + normalizedItems.reduce((s, i) => s + i.clampedDiscount, 0);
+        if (totalDiscounts > 0 && operator.role !== "admin") {
+          const perms = getOperatorEffectivePermissions(db, operator);
+          const discPct = grossTotal > 0 ? (totalDiscounts / grossTotal) * 100 : 0;
+          if (discPct > perms.max_discount_percent + 0.01) {
+            const sup = sale.supervisorPin ? verifySupervisorPin(sale.supervisorPin) : null;
+            if (!sup) {
+              logAccessDenied(db, operator, "sales:create", `Desconto ${discPct.toFixed(1)}% excede limite de ${perms.max_discount_percent}%`);
+              throw new Error(`Desconto de ${discPct.toFixed(1)}% excede seu limite (${perms.max_discount_percent}%). Informe o PIN de autorização.`);
+            }
+          }
+        }
         const total = Math.round(Math.max(0, itemsSubtotal - saleDiscount) * 100) / 100;
         if (Math.abs(total - sale.total) > 0.02) throw new Error("O total da venda não confere.");
         const paymentLabel = total === 0
@@ -626,6 +865,40 @@ export function openDatabase(filename: string) {
         }
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"sale",id,"sale.created",JSON.stringify({number,total,discountAmount:saleDiscount,paymentLabel,operator:operator.name,customer:customer?.name||null}));
+
+        // Automatic Commission calculation
+        const activeRules = db.prepare("SELECT * FROM commission_rules WHERE active=1").all() as any[];
+        const matchedRule = activeRules.find((r) => r.operator_id === operator.id) || activeRules.find((r) => !r.operator_id && !r.category);
+        if (matchedRule && total > 0) {
+          const commAmt = matchedRule.rule_type === "fixed"
+            ? Number(matchedRule.rate || 0)
+            : Math.round((total * (Number(matchedRule.rate || 0) / 100)) * 100) / 100;
+          if (commAmt > 0) {
+            db.prepare("INSERT INTO commission_entries (id, sale_id, operator_id, operator_name, sale_total, commission_amount, status) VALUES (?, ?, ?, ?, ?, ?, 'earned')")
+              .run(randomUUID(), id, operator.id, operator.name, total, commAmt);
+          }
+        }
+
+        // Automatic Loyalty Points
+        if (customer?.id && total > 0) {
+          const rt = db.prepare("SELECT loyalty_points_per_brl FROM system_runtime_settings WHERE id='default'").get() as any;
+          const pts = Math.floor(total * Number(rt?.loyalty_points_per_brl ?? 1));
+          if (pts > 0) {
+            db.prepare(`
+              INSERT INTO customer_profiles (customer_id, points_balance) VALUES (?, ?)
+              ON CONFLICT(customer_id) DO UPDATE SET points_balance=points_balance+excluded.points_balance, updated_at=CURRENT_TIMESTAMP
+            `).run(customer.id, pts);
+            db.prepare("INSERT INTO loyalty_transactions (id, customer_id, kind, points, reason, sale_id) VALUES (?, ?, 'earn', ?, ?, ?)")
+              .run(randomUUID(), customer.id, pts, `Compra #${number}`, id);
+          }
+        }
+
+        enqueueSyncEvent("sale", id, "upsert", {
+          id, number, subtotal: itemsSubtotal, discountAmount: saleDiscount, total,
+          paymentLabel, operator: operator.name, customerId: customer?.id || null,
+          items: normalizedItems.map(i => ({ productId: i.productId, quantity: i.quantity, lineTotal: i.lineTotal })),
+          payments: payments.map(p => ({ method: p.method, amount: p.amount, cardBrand: p.cardBrand || null, installments: p.installments || null, nsu: p.nsu || null }))
+        });
         return { id, number, total, changeAmount };
       });
       return tx();
@@ -752,14 +1025,22 @@ export function openDatabase(filename: string) {
             doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null
           );
       }
-      return db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+      const saved = db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+      enqueueSyncEvent("fiscal_document", id, "upsert", {
+        id, saleId: saved.sale_id, saleNumber: saved.sale_number, chave: saved.chave,
+        serie: saved.serie, number: saved.number, environment: saved.environment,
+        status: saved.status, cStat: saved.c_stat, protocol: saved.protocol
+      });
+      return saved;
     },
     markFiscalDocumentCancelled: (id:string, cancelProtocol:string|null, reason:string, operator:OperatorIdentity) => {
       db.prepare("UPDATE fiscal_documents SET status='cancelled',cancel_protocol=?,cancel_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
         .run(cancelProtocol, reason.trim(), id);
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"fiscal_document",id,"fiscal.cancelled",JSON.stringify({cancelProtocol,reason:reason.trim(),operator:operator.name}));
-      return db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+      const saved = db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+      enqueueSyncEvent("fiscal_document_cancellation", id, "upsert", { id, chave: saved.chave, cancelProtocol, reason: reason.trim() });
+      return saved;
     },
     getSaleForFiscal: (saleId:string) => {
       const sale = db.prepare("SELECT * FROM sales WHERE id=?").get(saleId) as any;
@@ -800,6 +1081,7 @@ export function openDatabase(filename: string) {
       const tx=db.transaction(()=>{
         db.prepare("INSERT INTO cash_sessions (id,opening_amount,opened_by,opened_by_name) VALUES (?,?,?,?)").run(id, amount, operator.id, operator.name);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"cash_session",id,"cash.opened",JSON.stringify({openingAmount:amount,operator:operator.name}));
+        enqueueSyncEvent("cash_session", id, "upsert", { id, status: "open", openingAmount: amount, operator: operator.name });
         return db.prepare("SELECT * FROM cash_sessions WHERE id=?").get(id);
       });
       return tx();
@@ -855,6 +1137,7 @@ export function openDatabase(filename: string) {
           .run(counted,expected,difference,operator.id,operator.name,current.id);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"cash_session",current.id,"cash.closed",JSON.stringify({counted,expected,difference,operator:operator.name}));
+        enqueueSyncEvent("cash_session", current.id, "upsert", { id: current.id, status: "closed", counted, expected, difference, operator: operator.name });
         return { success:true, expected_amount:expected, closing_amount:counted, difference };
       });
       return tx();
@@ -1002,6 +1285,80 @@ export function openDatabase(filename: string) {
         revenueWithHistoricalCost,unitsWithHistoricalCost,unitsWithoutHistoricalCost,lowStockThreshold,
         topProducts,daily,methods,lowStock};
     },
+    getCloudContext: () => db.prepare("SELECT * FROM cloud_context WHERE id='default'").get() as any,
+    saveCloudContext: (patch: {
+      supabase_url?: string | null;
+      supabase_anon_key?: string | null;
+      company_id?: string | null;
+      company_name?: string | null;
+      branch_id?: string | null;
+      branch_name?: string | null;
+      terminal_id?: string | null;
+      terminal_code?: string | null;
+      sync_enabled?: boolean;
+      last_sync_at?: string | null;
+      last_sync_error?: string | null;
+    }) => {
+      const current = db.prepare("SELECT * FROM cloud_context WHERE id='default'").get() as any;
+      db.prepare(`UPDATE cloud_context SET
+        supabase_url=?,supabase_anon_key=?,company_id=?,company_name=?,branch_id=?,branch_name=?,
+        terminal_id=?,terminal_code=?,sync_enabled=?,last_sync_at=?,last_sync_error=?,updated_at=CURRENT_TIMESTAMP
+        WHERE id='default'`).run(
+        patch.supabase_url !== undefined ? (patch.supabase_url?.trim() || null) : current.supabase_url,
+        patch.supabase_anon_key !== undefined ? (patch.supabase_anon_key?.trim() || null) : current.supabase_anon_key,
+        patch.company_id !== undefined ? (patch.company_id || null) : current.company_id,
+        patch.company_name !== undefined ? (patch.company_name || null) : current.company_name,
+        patch.branch_id !== undefined ? (patch.branch_id || null) : current.branch_id,
+        patch.branch_name !== undefined ? (patch.branch_name || null) : current.branch_name,
+        patch.terminal_id !== undefined ? (patch.terminal_id || null) : current.terminal_id,
+        patch.terminal_code !== undefined ? (patch.terminal_code || null) : current.terminal_code,
+        patch.sync_enabled !== undefined ? (patch.sync_enabled ? 1 : 0) : current.sync_enabled,
+        patch.last_sync_at !== undefined ? patch.last_sync_at : current.last_sync_at,
+        patch.last_sync_error !== undefined ? patch.last_sync_error : current.last_sync_error
+      );
+      return db.prepare("SELECT * FROM cloud_context WHERE id='default'").get() as any;
+    },
+    getOutboxStats: () => {
+      const rows = db.prepare("SELECT status, COUNT(*) AS n FROM sync_outbox GROUP BY status").all() as Array<{ status: string; n: number }>;
+      const getCount = (s: string) => rows.find(r => r.status === s)?.n || 0;
+      const pending = getCount("pending") + getCount("processing");
+      const failed = getCount("failed");
+      const synced = getCount("synced");
+      return { pending, failed, synced, total: pending + failed + synced };
+    },
+    listSyncOutbox: (limit = 50) => db.prepare("SELECT * FROM sync_outbox ORDER BY datetime(created_at) DESC, rowid DESC LIMIT ?").all(Math.min(200, Math.max(1, limit))),
+    claimPendingOutboxEvents: (limit = 25) => {
+      const tx = db.transaction(() => {
+        const rows = db.prepare(`SELECT * FROM sync_outbox
+          WHERE status IN ('pending','processing') AND datetime(next_attempt_at) <= datetime('now')
+          ORDER BY datetime(created_at) ASC, rowid ASC LIMIT ?`).all(limit) as any[];
+        if (rows.length) {
+          const mark = db.prepare("UPDATE sync_outbox SET status='processing' WHERE id=?");
+          for (const row of rows) mark.run(row.id);
+        }
+        return rows;
+      });
+      return tx();
+    },
+    markOutboxSynced: (ids: string[]) => {
+      if (!ids.length) return;
+      const tx = db.transaction(() => {
+        const stmt = db.prepare("UPDATE sync_outbox SET status='synced',synced_at=CURRENT_TIMESTAMP,last_error=NULL WHERE id=?");
+        for (const id of ids) stmt.run(id);
+      });
+      tx();
+    },
+    markOutboxRetry: (id: string, errorMessage: string, delaySeconds: number, fatal = false) => {
+      const row = db.prepare("SELECT attempt_count FROM sync_outbox WHERE id=?").get(id) as { attempt_count: number } | undefined;
+      const attempts = (row?.attempt_count || 0) + 1;
+      const nextStatus = fatal || attempts >= 12 ? "failed" : "pending";
+      db.prepare(`UPDATE sync_outbox SET status=?,attempt_count=?,next_attempt_at=datetime('now', '+' || ? || ' seconds'),last_error=? WHERE id=?`)
+        .run(nextStatus, attempts, Math.max(5, Math.round(delaySeconds)), errorMessage.slice(0, 500), id);
+    },
+    retryFailedOutboxEvents: () => {
+      const res = db.prepare("UPDATE sync_outbox SET status='pending',attempt_count=0,next_attempt_at=datetime('now'),last_error=NULL WHERE status='failed'").run();
+      return { requeued: res.changes };
+    },
     financialOverview: (fromDate:string,toDate:string) => {
       if(!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate) || fromDate>toDate) {
         throw new Error("Período financeiro inválido.");
@@ -1022,6 +1379,12 @@ export function openDatabase(filename: string) {
       const outstanding=db.prepare("SELECT COALESCE(SUM(total_amount-paid_amount),0) AS total FROM purchase_payables WHERE status!='paid'").get() as {total:number};
       return {fromDate,toDate,totalIncome:Math.round(totalIncome*100)/100,totalExpenses:Math.round(totalExpenses*100)/100,
         net:Math.round((totalIncome-totalExpenses)*100)/100,outstanding:Number(outstanding.total)||0,rows};
-    }
+    },
+    labels,
+    platform,
+    verifySupervisorPin,
+    getOperatorEffectivePermissions: (op: OperatorSession) => getOperatorEffectivePermissions(db, op),
+    saveOperatorCustomPermissions: (operatorId: string, input: any, actor: OperatorSession) => saveOperatorCustomPermissions(db, operatorId, input, actor),
+    logAccessDenied: (op: OperatorSession | undefined, channel: string, reason: string) => logAccessDenied(db, op, channel, reason)
   };
 }

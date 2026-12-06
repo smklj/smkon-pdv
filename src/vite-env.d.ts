@@ -13,23 +13,27 @@ import type {
   FiscalDocument,
   PaymentIntegrations,
   HeldSale,
-  AuditLogEntry
+  AuditLogEntry,
+  CloudStatus,
+  CloudTenant,
+  SyncOutboxItem
 } from "./types";
 
 declare global {
   interface Window {
     smkon: {
       authStatus: () => Promise<{setupRequired:boolean}>;
-      authCurrent: () => Promise<{id:string;name:string;role:"admin"|"operator"}|null>;
-      setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
-      login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
+      authCurrent: () => Promise<{id:string;name:string;role:"admin"|"manager"|"operator";unit_id?:string|null}|null>;
+      setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"manager"|"operator"}>;
+      login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"manager"|"operator";unit_id?:string|null}>;
       logout: () => Promise<{success:boolean}>;
-      listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string}>>;
-      createOperator: (name:string,pin:string,role:"admin"|"operator") => Promise<unknown>;
+      listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"manager"|"operator";active:number;unit_id?:string|null;created_at:string}>>;
+      createOperator: (name:string,pin:string,role:"admin"|"manager"|"operator",unitId?:string|null) => Promise<unknown>;
       setOperatorActive: (id:string,active:boolean) => Promise<{success:boolean;active:boolean}>;
       changeOperatorPin: (id:string,pin:string) => Promise<{success:boolean}>;
       listProducts: () => Promise<Product[]>;
       listAllProducts: () => Promise<Product[]>;
+      searchProductsFast: (query: string, category?: string, limit?: number, offset?: number) => Promise<Product[]>;
       setProductActive: (id:string, active:boolean) => Promise<{success:boolean;active:boolean}>;
       saveProduct: (product: Partial<Product>) => Promise<Product>;
       listCustomers: () => Promise<Customer[]>;
@@ -49,8 +53,8 @@ declare global {
       adjustStock: (productId:string,movementType:string,quantity:number,reason:string) => Promise<{success:boolean;stock:number}>;
       listSales: () => Promise<Sale[]>;
       paymentTotals: () => Promise<Array<{method:string;total:number}>>;
-      createSale: (sale: {items: Array<{productId:string;quantity:number;unitPrice:number;discountAmount?:number}>;paymentMethod?:string;payments?:Array<{method:string;amount:number;cardBrand?:string;installments?:number;nsu?:string;externalId?:string;provider?:string}>;customerId?:string;discountAmount?:number;cashReceived?:number;notes?:string;total:number}) => Promise<{id:string;number:number;total:number;changeAmount?:number}>;
-      cancelSale: (saleId:string, reason:string) => Promise<{success:boolean;saleNumber:number}>;
+      createSale: (sale: {items: Array<{productId:string;quantity:number;unitPrice:number;discountAmount?:number}>;paymentMethod?:string;payments?:Array<{method:string;amount:number;cardBrand?:string;installments?:number;nsu?:string;externalId?:string;provider?:string}>;customerId?:string;discountAmount?:number;cashReceived?:number;notes?:string;total:number;supervisorPin?:string}) => Promise<{id:string;number:number;total:number;changeAmount?:number}>;
+      cancelSale: (saleId:string, reason:string, supervisorPin?:string) => Promise<{success:boolean;saleNumber:number}>;
       listSaleItems: (saleId:string) => Promise<SaleItem[]>;
       getSaleDetails: (saleId:string) => Promise<{sale:Sale;items:SaleItem[];payments:SalePayment[]}>;
       listHeldSales: () => Promise<HeldSale[]>;
@@ -87,8 +91,89 @@ declare global {
       listCashMovements: () => Promise<Array<{id:string;movement_type:string;amount:number;reason:string;operator_id?:string|null;operator_name?:string|null;created_at:string}>>;
       cashMovement: (type:string,amount:number,reason:string) => Promise<{success:boolean}>;
       listAuditLogs: (limit?:number) => Promise<AuditLogEntry[]>;
+      getCloudStatus: () => Promise<CloudStatus>;
+      configureCloud: (supabaseUrl:string, supabaseAnonKey?:string) => Promise<CloudStatus>;
+      cloudSignIn: (email:string, password:string) => Promise<CloudStatus>;
+      cloudSignUp: (email:string, password:string) => Promise<{status:CloudStatus;confirmationRequired:boolean}>;
+      cloudSignOut: () => Promise<CloudStatus>;
+      listCloudTenants: () => Promise<CloudTenant[]>;
+      createCloudCompany: (input:{legalName:string;tradeName:string;taxDocument?:string;branchName?:string}) => Promise<unknown>;
+      bindCloudTerminal: (input:{companyId:string;companyName:string;branchId:string;branchName:string;terminalCode:string;displayName:string;enableSync?:boolean}) => Promise<CloudStatus>;
+      toggleCloudSync: (enabled:boolean) => Promise<CloudStatus>;
+      syncCloudNow: () => Promise<{synced:number;skipped?:boolean;error?:string}>;
+      listCloudOutbox: (limit?:number) => Promise<SyncOutboxItem[]>;
+      retryFailedOutbox: () => Promise<{requeued:number}>;
       backupDatabase: () => Promise<{canceled:boolean;filePath?:string}>;
       restoreDatabase: () => Promise<{canceled:boolean;safetyCopy?:string}>;
+      labelsListTemplates: () => Promise<any[]>;
+      labelsSaveTemplate: (input: any) => Promise<any>;
+      labelsDuplicateTemplate: (id: string) => Promise<any>;
+      labelsDeleteTemplate: (id: string) => Promise<{success:boolean}>;
+      labelsGetTemplateVersions: (templateId: string) => Promise<any[]>;
+      labelsImportTemplate: (rawJson: string) => Promise<any>;
+      labelsListPaperProfiles: () => Promise<any[]>;
+      labelsSavePaperProfile: (input: any) => Promise<any>;
+      labelsDeletePaperProfile: (id: string) => Promise<{success:boolean}>;
+      labelsListPrinterProfiles: () => Promise<any[]>;
+      labelsSavePrinterProfile: (input: any) => Promise<any>;
+      labelsListCalibrations: () => Promise<any[]>;
+      labelsSaveCalibration: (input: any) => Promise<any>;
+      labelsGetAutomationRules: () => Promise<any>;
+      labelsSaveAutomationRules: (input: any) => Promise<any>;
+      labelsListPendingItems: (filters?: any) => Promise<any[]>;
+      labelsUpdatePendingItem: (id: string, patch: any) => Promise<any>;
+      labelsListNotifications: (includeResolved?: boolean) => Promise<any[]>;
+      labelsUpdateNotificationStatus: (id: string, status: string) => Promise<any>;
+      labelsListPrintJobs: (limit?: number) => Promise<any[]>;
+      labelsGetPrintJobItems: (jobId: string) => Promise<any[]>;
+      labelsCreatePrintJob: (input: any) => Promise<any>;
+      labelsUpdatePrintJobStatus: (jobId: string, status: string, errorMessage?: string | null) => Promise<any>;
+      labelsPrintHtml: (payload: any) => Promise<{success:boolean;usedSystemDialog:boolean;error?:string}>;
+      labelsExportPdf: (payload: any) => Promise<{canceled:boolean;filePath?:string}>;
+      labelsPrintCalibrationTest: (params: any) => Promise<{success:boolean;usedSystemDialog:boolean;error?:string}>;
+      labelsImportImage: () => Promise<{canceled:boolean;fileName?:string;dataUrl?:string}>;
+      labelsExportTemplateFile: (payload: {fileName:string;content:string}) => Promise<{canceled:boolean;filePath?:string}>;
+      labelsImportTemplateFile: () => Promise<{canceled:boolean;template?:any}>;
+      getMyPermissions: () => Promise<any>;
+      getOperatorPermissions: (operatorId: string) => Promise<any>;
+      saveOperatorPermissions: (operatorId: string, input: any) => Promise<any>;
+      getRuntimeSettings: () => Promise<any>;
+      saveRuntimeSettings: (input: any) => Promise<any>;
+      getCommercialIntelligence: (fromDate: string, toDate: string) => Promise<any>;
+      getSmartDemandForecast: (daysWindow?: number) => Promise<any[]>;
+      getAutopilotActions: () => Promise<any[]>;
+      simulatePricing: (input: any) => Promise<any>;
+      listReturns: () => Promise<any[]>;
+      createReturn: (input: any) => Promise<any>;
+      listPurchaseOrders: () => Promise<any[]>;
+      getPurchaseOrderItems: (orderId: string) => Promise<any[]>;
+      createPurchaseOrder: (input: any) => Promise<any>;
+      receivePurchaseOrder: (orderId: string, items: any) => Promise<any>;
+      getCustomerCrmDetails: (customerId: string) => Promise<any>;
+      saveCustomerCrmProfile: (customerId: string, input: any) => Promise<any>;
+      adjustLoyaltyPoints: (customerId: string, kind: string, points: number, reason: string) => Promise<any>;
+      listCrmCampaigns: () => Promise<any[]>;
+      createCrmCampaign: (input: any) => Promise<any>;
+      listCommissionRules: () => Promise<any[]>;
+      saveCommissionRule: (input: any) => Promise<any>;
+      listCommissionEntries: () => Promise<any[]>;
+      listTasks: () => Promise<any[]>;
+      saveTask: (input: any) => Promise<any>;
+      updateTaskStatus: (id: string, status: string, notes?: string) => Promise<any>;
+      listInventoryCounts: () => Promise<any[]>;
+      createInventoryCount: (input: any) => Promise<any>;
+      getInventoryCountItems: (countId: string) => Promise<any[]>;
+      upsertInventoryCountItem: (countId: string, productId: string, countedQty: number) => Promise<any[]>;
+      applyInventoryCount: (countId: string) => Promise<any>;
+      listUnits: () => Promise<any[]>;
+      saveUnit: (input: any) => Promise<any>;
+      listStockTransfers: () => Promise<any[]>;
+      createStockTransfer: (input: any) => Promise<any>;
+      listProductMedia: (productId?: string) => Promise<any[]>;
+      saveProductMedia: (productId: string, dataUrl: string, isPrimary?: boolean) => Promise<any>;
+      getAuditAnalytics: () => Promise<any>;
+      resolveApprovalRequest: (id: string, decision: string) => Promise<any>;
+      askSmartAssistant: (question: string) => Promise<{answer:string;restricted?:boolean;suggestedAction?:{label:string;page:string}}>;
     }
   }
 }

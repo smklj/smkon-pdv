@@ -2,9 +2,9 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import {
   CheckCircle2, Clock, FileCheck2, KeyRound, Printer, RefreshCw,
-  ShieldAlert, Store, CreditCard, Wallet, X, AlertTriangle, Send
+  ShieldAlert, Store, CreditCard, Wallet, X, AlertTriangle, Send, Cloud, CloudOff
 } from "lucide-react";
-import type { FiscalDocument, FiscalSettings, PaymentIntegrations, PrinterSettings } from "../types";
+import type { CloudStatus, CloudTenant, FiscalDocument, FiscalSettings, PaymentIntegrations, PrinterSettings, SyncOutboxItem } from "../types";
 import { dateTime } from "./PosModals";
 
 const UFS = [
@@ -213,7 +213,10 @@ export function SettingsView({
   payTokens,
   setPayTokens,
   payBusy,
-  onSavePayIntegrations
+  onSavePayIntegrations,
+  cloudStatus,
+  onCloudRefresh,
+  onNotice
 }: {
   storeForm: { store_name: string; legal_name: string; document: string; phone: string; address: string; city: string; pix_key: string; receipt_footer: string; low_stock_threshold: string };
   setStoreForm: (v: any) => void;
@@ -240,24 +243,65 @@ export function SettingsView({
   setPayTokens: (v: { pix_token: string; tef_token: string }) => void;
   payBusy: boolean;
   onSavePayIntegrations: (e: FormEvent) => Promise<void>;
+  cloudStatus: CloudStatus | null;
+  onCloudRefresh: () => Promise<void>;
+  onNotice: (msg: string) => void;
 }) {
-  const [tab, setTab] = useState<"loja" | "impressora" | "fiscal" | "pagamentos">("loja");
+  const [tab, setTab] = useState<"loja" | "impressora" | "fiscal" | "pagamentos" | "nuvem">("loja");
+  const [cloudUrl, setCloudUrl] = useState(cloudStatus?.supabaseUrl || "");
+  const [cloudAnonKey, setCloudAnonKey] = useState("");
+  const [cloudEmail, setCloudEmail] = useState("");
+  const [cloudPassword, setCloudPassword] = useState("");
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [tenants, setTenants] = useState<CloudTenant[]>([]);
+  const [selectedCompanyId, setSelectedCompanyId] = useState(cloudStatus?.companyId || "");
+  const [selectedBranchId, setSelectedBranchId] = useState(cloudStatus?.branchId || "");
+  const [terminalCode, setTerminalCode] = useState(cloudStatus?.terminalCode || "CAIXA-01");
+  const [terminalName, setTerminalName] = useState("PDV Principal");
+  const [newCompanyLegal, setNewCompanyLegal] = useState("");
+  const [newCompanyTrade, setNewCompanyTrade] = useState("");
+  const [newCompanyDoc, setNewCompanyDoc] = useState("");
+  const [newBranchName, setNewBranchName] = useState("Matriz");
+  const [outboxItems, setOutboxItems] = useState<SyncOutboxItem[]>([]);
+
+  async function loadCloudDetails() {
+    setCloudBusy(true);
+    try {
+      await onCloudRefresh();
+      const [outbox, loadedTenants] = await Promise.all([
+        window.smkon.listCloudOutbox(30),
+        cloudStatus?.authenticated ? window.smkon.listCloudTenants() : Promise.resolve([])
+      ]);
+      setOutboxItems(outbox);
+      if (loadedTenants.length) {
+        setTenants(loadedTenants);
+        const firstComp = loadedTenants.find((t) => t.id === (cloudStatus?.companyId || selectedCompanyId)) || loadedTenants[0];
+        if (firstComp) {
+          setSelectedCompanyId(firstComp.id);
+          if (firstComp.branches[0]) setSelectedBranchId(firstComp.branches[0].id);
+        }
+      }
+    } catch (e) {
+      onNotice(e instanceof Error ? e.message : "Erro ao carregar dados da nuvem.");
+    } finally { setCloudBusy(false); }
+  }
 
   return (
     <section className="content">
       <div className="section-head">
         <div>
           <h2>Configurações do terminal</h2>
-          <p>Gerencie dados da loja, impressora térmica e gaveta ESC/POS, emissão fiscal NFC-e e pagamentos integrados.</p>
+          <p>Gerencie dados da loja, impressora térmica e gaveta ESC/POS, emissão fiscal NFC-e, pagamentos e nuvem.</p>
         </div>
         <button className="secondary" onClick={onRefreshPrinters} disabled={printerBusy}><RefreshCw size={16} /> Atualizar impressoras</button>
       </div>
 
       <div className="category-pills" style={{ marginBottom: 18 }}>
-        <button type="button" className={`cat-pill ${tab === "loja" ? "active" : ""}`} onClick={() => setTab("loja")}><Store size={13} /> Dados da Loja &amp; Cupom</button>
-        <button type="button" className={`cat-pill ${tab === "impressora" ? "active" : ""}`} onClick={() => setTab("impressora")}><Printer size={13} /> Impressora &amp; Gaveta ESC/POS</button>
-        <button type="button" className={`cat-pill ${tab === "fiscal" ? "active" : ""}`} onClick={() => setTab("fiscal")}><FileCheck2 size={13} /> Fiscal · NFC-e (SEFAZ)</button>
-        <button type="button" className={`cat-pill ${tab === "pagamentos" ? "active" : ""}`} onClick={() => setTab("pagamentos")}><CreditCard size={13} /> PIX API &amp; Maquininha</button>
+        <button type="button" className={`cat-pill ${tab === "loja" ? "active" : ""}`} onClick={() => setTab("loja")}><Store size={14} /> Dados da Loja &amp; Cupom</button>
+        <button type="button" className={`cat-pill ${tab === "impressora" ? "active" : ""}`} onClick={() => setTab("impressora")}><Printer size={14} /> Impressora &amp; Gaveta ESC/POS</button>
+        <button type="button" className={`cat-pill ${tab === "fiscal" ? "active" : ""}`} onClick={() => setTab("fiscal")}><FileCheck2 size={14} /> Fiscal · NFC-e (SEFAZ)</button>
+        <button type="button" className={`cat-pill ${tab === "pagamentos" ? "active" : ""}`} onClick={() => setTab("pagamentos")}><CreditCard size={14} /> PIX API &amp; Maquininha</button>
+        <button type="button" className={`cat-pill ${tab === "nuvem" ? "active" : ""}`} onClick={() => { setTab("nuvem"); loadCloudDetails(); }}><Cloud size={14} /> Nuvem &amp; Sync (SaaS)</button>
       </div>
 
       {tab === "loja" && (
@@ -405,7 +449,7 @@ export function SettingsView({
           <div className="panel-head">
             <div>
               <h3>PIX Dinâmico (API Bancária/PSP) e Maquininha SmartPOS / TEF</h3>
-              <p>Todos os tokens são armazenados criptografados com o Cofre de Credenciais do Windows (`safeStorage`).</p>
+              <p>Todos os tokens são armazenados criptografados com o Cofre de Credenciais do Windows (safeStorage).</p>
             </div>
           </div>
           <div className="printer-settings-body">
@@ -448,6 +492,219 @@ export function SettingsView({
             </div>
           </div>
         </form>
+      )}
+
+      {tab === "nuvem" && (
+        <>
+          <div className="panel printer-settings-panel">
+            <div className="panel-head">
+              <div>
+                <h3>Conexão Supabase &amp; Autenticação do Proprietário</h3>
+                <p>SQLite continua sendo a fonte local offline-first. Os eventos são enfileirados em outbox e sincronizados com segurança via RLS.</p>
+              </div>
+              <span className={`pill ${cloudStatus?.syncEnabled ? "pill-ok" : "pill-neutral"}`}>
+                {cloudStatus?.syncEnabled ? <><Cloud size={12} /> Sync ativo</> : <><CloudOff size={12} /> Modo local</>}
+              </span>
+            </div>
+            <div className="printer-settings-body">
+              <label>URL do Projeto Supabase
+                <input value={cloudUrl || cloudStatus?.supabaseUrl || ""} onChange={(e) => setCloudUrl(e.target.value)} placeholder="https://seu-projeto.supabase.co" />
+              </label>
+              <label>Publishable / Anon Key ({cloudStatus?.hasAnonKey ? "configurada" : "pendente"})
+                <input type="password" value={cloudAnonKey} onChange={(e) => setCloudAnonKey(e.target.value)} placeholder={cloudStatus?.hasAnonKey ? "••••••••••••" : "eyJ... ou sb_publishable_..."} />
+              </label>
+              <div className="printer-settings-actions">
+                <button type="button" className="secondary" disabled={cloudBusy} onClick={async () => {
+                  setCloudBusy(true);
+                  try {
+                    await window.smkon.configureCloud(cloudUrl || cloudStatus?.supabaseUrl || "", cloudAnonKey || undefined);
+                    setCloudAnonKey("");
+                    await loadCloudDetails();
+                    onNotice("Projeto Supabase salvo.");
+                  } catch (e) { onNotice(e instanceof Error ? e.message : "Erro ao salvar Supabase."); }
+                  finally { setCloudBusy(false); }
+                }}>Salvar projeto Supabase</button>
+                <span className="muted">Instalação deste terminal: <code>{cloudStatus?.installationId || "—"}</code></span>
+              </div>
+
+              {cloudStatus?.authenticated ? (
+                <div className="printer-toggle">
+                  <div>
+                    <b>Conectado como {cloudStatus.userEmail}</b>
+                    <p>{cloudStatus.companyName ? `Empresa: ${cloudStatus.companyName} · Filial: ${cloudStatus.branchName} · Terminal: ${cloudStatus.terminalCode}` : "Selecione ou crie uma empresa abaixo para vincular este terminal."}</p>
+                  </div>
+                  <button type="button" className="secondary" disabled={cloudBusy} onClick={async () => {
+                    setCloudBusy(true);
+                    try { await window.smkon.cloudSignOut(); await loadCloudDetails(); onNotice("Sessão na nuvem encerrada."); }
+                    catch (e) { onNotice(e instanceof Error ? e.message : "Erro ao sair."); }
+                    finally { setCloudBusy(false); }
+                  }}>Desconectar conta</button>
+                </div>
+              ) : (
+                <>
+                  <label>E-mail da conta proprietária
+                    <input type="email" value={cloudEmail} onChange={(e) => setCloudEmail(e.target.value)} placeholder="gestao@sualoja.com.br" />
+                  </label>
+                  <label>Senha
+                    <input type="password" value={cloudPassword} onChange={(e) => setCloudPassword(e.target.value)} placeholder="Sua senha" />
+                  </label>
+                  <div className="printer-settings-actions">
+                    <button type="button" className="primary" disabled={cloudBusy || !cloudStatus?.configured} onClick={async () => {
+                      setCloudBusy(true);
+                      try {
+                        await window.smkon.cloudSignIn(cloudEmail, cloudPassword);
+                        setCloudPassword("");
+                        await loadCloudDetails();
+                        onNotice("Autenticado na nuvem com sucesso.");
+                      } catch (e) { onNotice(e instanceof Error ? e.message : "Falha no login."); }
+                      finally { setCloudBusy(false); }
+                    }}>Entrar na nuvem</button>
+                    <button type="button" className="secondary" disabled={cloudBusy || !cloudStatus?.configured} onClick={async () => {
+                      setCloudBusy(true);
+                      try {
+                        const res = await window.smkon.cloudSignUp(cloudEmail, cloudPassword);
+                        setCloudPassword("");
+                        await loadCloudDetails();
+                        onNotice(res.confirmationRequired ? "Conta criada! Confirme seu e-mail antes de entrar." : "Conta criada e conectada!");
+                      } catch (e) { onNotice(e instanceof Error ? e.message : "Falha ao criar conta."); }
+                      finally { setCloudBusy(false); }
+                    }}>Criar nova conta</button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          {cloudStatus?.authenticated && (
+            <div className="panel printer-settings-panel">
+              <div className="panel-head">
+                <div><h3>Vínculo de Empresa, Filial e Terminal</h3><p>Associe este computador a uma empresa e filial para habilitar a fila de sincronização.</p></div>
+                <button type="button" className="secondary" disabled={cloudBusy} onClick={loadCloudDetails}><RefreshCw size={14} /> Atualizar empresas</button>
+              </div>
+              <div className="printer-settings-body">
+                {tenants.length > 0 && (
+                  <>
+                    <label>Empresa
+                      <select value={selectedCompanyId} onChange={(e) => {
+                        setSelectedCompanyId(e.target.value);
+                        const comp = tenants.find((t) => t.id === e.target.value);
+                        setSelectedBranchId(comp?.branches[0]?.id || "");
+                      }}>
+                        {tenants.map((t) => <option key={t.id} value={t.id}>{t.trade_name} ({t.role})</option>)}
+                      </select>
+                    </label>
+                    <label>Filial
+                      <select value={selectedBranchId} onChange={(e) => setSelectedBranchId(e.target.value)}>
+                        {(tenants.find((t) => t.id === selectedCompanyId)?.branches || []).map((b) => <option key={b.id} value={b.id}>{b.name} ({b.code})</option>)}
+                      </select>
+                    </label>
+                    <label>Código do terminal
+                      <input value={terminalCode} onChange={(e) => setTerminalCode(e.target.value)} placeholder="CAIXA-01" />
+                    </label>
+                    <label>Nome do terminal
+                      <input value={terminalName} onChange={(e) => setTerminalName(e.target.value)} placeholder="PDV Balcão" />
+                    </label>
+                    <div className="printer-settings-actions">
+                      <button type="button" className="primary" disabled={cloudBusy || !selectedCompanyId || !selectedBranchId} onClick={async () => {
+                        const comp = tenants.find((t) => t.id === selectedCompanyId);
+                        const branch = comp?.branches.find((b) => b.id === selectedBranchId);
+                        if (!comp || !branch) return;
+                        setCloudBusy(true);
+                        try {
+                          await window.smkon.bindCloudTerminal({
+                            companyId: comp.id,
+                            companyName: comp.trade_name,
+                            branchId: branch.id,
+                            branchName: branch.name,
+                            terminalCode,
+                            displayName: terminalName,
+                            enableSync: true
+                          });
+                          await loadCloudDetails();
+                          onNotice(`Terminal ${terminalCode} vinculado à filial ${branch.name}!`);
+                        } catch (e) { onNotice(e instanceof Error ? e.message : "Erro ao vincular terminal."); }
+                        finally { setCloudBusy(false); }
+                      }}>Vincular e ativar sync</button>
+                      {cloudStatus.terminalId && (
+                        <button type="button" className="secondary" disabled={cloudBusy} onClick={async () => {
+                          await window.smkon.toggleCloudSync(!cloudStatus.syncEnabled);
+                          await loadCloudDetails();
+                        }}>{cloudStatus.syncEnabled ? "Pausar sincronização" : "Retomar sincronização"}</button>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                <div className="full-field" style={{ borderTop: "1px solid var(--line)", paddingTop: 14, marginTop: 4 }}>
+                  <b style={{ fontSize: 13, color: "var(--brand)" }}>Criar nova empresa na nuvem</b>
+                </div>
+                <label>Razão social<input value={newCompanyLegal} onChange={(e) => setNewCompanyLegal(e.target.value)} placeholder="SMKON Comércio Ltda" /></label>
+                <label>Nome fantasia<input value={newCompanyTrade} onChange={(e) => setNewCompanyTrade(e.target.value)} placeholder="SMKON Loja 1" /></label>
+                <label>CNPJ (opcional)<input value={newCompanyDoc} onChange={(e) => setNewCompanyDoc(e.target.value)} placeholder="00.000.000/0001-00" /></label>
+                <label>Nome da filial inicial<input value={newBranchName} onChange={(e) => setNewBranchName(e.target.value)} placeholder="Matriz" /></label>
+                <div className="printer-settings-actions">
+                  <button type="button" className="secondary" disabled={cloudBusy || !newCompanyLegal.trim() || !newCompanyTrade.trim()} onClick={async () => {
+                    setCloudBusy(true);
+                    try {
+                      await window.smkon.createCloudCompany({ legalName: newCompanyLegal, tradeName: newCompanyTrade, taxDocument: newCompanyDoc, branchName: newBranchName });
+                      setNewCompanyLegal(""); setNewCompanyTrade(""); setNewCompanyDoc("");
+                      await loadCloudDetails();
+                      onNotice("Empresa e filial criadas na nuvem!");
+                    } catch (e) { onNotice(e instanceof Error ? e.message : "Erro ao criar empresa."); }
+                    finally { setCloudBusy(false); }
+                  }}>Criar empresa na nuvem</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="panel table-wrap">
+            <div className="panel-head">
+              <div>
+                <h3>Fila de sincronização local (Outbox)</h3>
+                <p>
+                  Pendentes: <strong>{cloudStatus?.outbox.pending ?? 0}</strong> · Sincronizados: <strong>{cloudStatus?.outbox.synced ?? 0}</strong> · Falhas: <strong>{cloudStatus?.outbox.failed ?? 0}</strong>
+                  {cloudStatus?.lastSyncAt ? ` · Último envio: ${dateTime(cloudStatus.lastSyncAt)}` : ""}
+                </p>
+              </div>
+              <div className="actions-cell">
+                {(cloudStatus?.outbox.failed ?? 0) > 0 && (
+                  <button type="button" className="secondary" disabled={cloudBusy} onClick={async () => {
+                    await window.smkon.retryFailedOutbox();
+                    await loadCloudDetails();
+                  }}>Reenfileirar falhas</button>
+                )}
+                <button type="button" className="primary" disabled={cloudBusy || !cloudStatus?.syncEnabled} onClick={async () => {
+                  setCloudBusy(true);
+                  try {
+                    const res = await window.smkon.syncCloudNow();
+                    await loadCloudDetails();
+                    onNotice(res.error ? `Sync com alerta: ${res.error}` : `${res.synced} evento(s) sincronizado(s).`);
+                  } finally { setCloudBusy(false); }
+                }}><RefreshCw size={14} /> Sincronizar agora</button>
+              </div>
+            </div>
+            {cloudStatus?.lastSyncError && <div className="form-error" style={{ margin: "12px 16px" }}>{cloudStatus.lastSyncError}</div>}
+            <table>
+              <thead><tr><th>OCORRÊNCIA</th><th>ENTIDADE</th><th>OPERAÇÃO</th><th>STATUS</th><th>TENTATIVAS</th><th>ÚLTIMO ERRO</th></tr></thead>
+              <tbody>
+                {outboxItems.map((ev) => (
+                  <tr key={ev.id}>
+                    <td>{dateTime(ev.occurred_at)}</td>
+                    <td className="strong">{ev.entity_type}</td>
+                    <td>{ev.operation}</td>
+                    <td><span className={`pill ${ev.status === "synced" ? "pill-ok" : ev.status === "failed" ? "pill-warn" : "pill-neutral"}`}>{ev.status}</span></td>
+                    <td>{ev.attempt_count}</td>
+                    <td className="audit-details">{ev.last_error || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {outboxItems.length === 0 && (
+              <div className="empty"><Cloud size={22} /><span>Nenhum evento na fila outbox ainda. As operações continuam salvas normalmente no SQLite local.</span></div>
+            )}
+          </div>
+        </>
       )}
     </section>
   );

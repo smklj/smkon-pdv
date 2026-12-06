@@ -14,6 +14,8 @@ import {
   checkDynamicPixStatus, checkMercadoPagoPointOrder,
   createDynamicPixCharge, createMercadoPagoPointOrder
 } from "./payments";
+import { createCloudSyncManager } from "./cloudSync";
+import { buildCalibrationTestHtml, exportLabelPdf, printLabelHtml } from "./labels/printEngine";
 
 function encryptSecret(plain: string): string {
   const clean = plain || "";
@@ -37,6 +39,8 @@ function decryptSecret(stored: string | null | undefined): string {
 
 let mainWindow: BrowserWindow | null = null;
 let db: ReturnType<typeof openDatabase>;
+let cloudSync: ReturnType<typeof createCloudSyncManager>;
+let syncTimer: ReturnType<typeof setInterval> | null = null;
 let databasePath = "";
 type PrinterSettings = { printerName:string; paperWidth:58|80; directPrint:boolean; autoOpenDrawer:boolean; drawerPin:0|1; rawEscPosPrint:boolean };
 const defaultPrinterSettings:PrinterSettings = { printerName:"", paperWidth:80, directPrint:false, autoOpenDrawer:false, drawerPin:0, rawEscPosPrint:false };
@@ -68,27 +72,54 @@ function writePrinterSettings(input:Partial<PrinterSettings>):PrinterSettings {
   return next;
 }
 
-type OperatorSession = { id:string; name:string; role:"admin"|"operator" };
+type OperatorSession = { id:string; name:string; role:"admin"|"manager"|"operator"; unit_id?:string|null };
 const sessions = new Map<number,OperatorSession>();
 const loginAttempts = new Map<number,{count:number;blockedUntil:number}>();
-const operatorPermissions:Record<string,Array<"admin"|"operator">> = {
-  "products:list":["admin","operator"], "products:list-all":["admin"], "products:set-active":["admin"], "products:save":["admin"],
-  "customers:list":["admin","operator"], "customers:save":["admin","operator"], "suppliers:list":["admin","operator"], "suppliers:save":["admin"],
-  "stock:movements":["admin","operator"], "stock:adjust":["admin"], "stock:insights":["admin"],
-  "purchases:list":["admin"], "purchases:create":["admin"], "purchases:items":["admin"],
-  "payables:list":["admin"], "payables:payments":["admin"], "payables:pay":["admin"], "finance:overview":["admin"], "reports:management":["admin"],
-  "sales:list":["admin","operator"], "sales:payment-totals":["admin"], "sales:create":["admin","operator"], "sales:cancel":["admin"], "sales:items":["admin","operator"], "sales:details":["admin","operator"], "sales:print-receipt":["admin","operator"],
-  "sales:held:list":["admin","operator"], "sales:held:save":["admin","operator"], "sales:held:delete":["admin","operator"],
-  "printer:settings:get":["admin","operator"], "printer:settings:save":["admin"], "printer:list":["admin"], "printer:open-drawer":["admin","operator"],
-  "store:settings:get":["admin","operator"], "store:settings:save":["admin"], "pix:qr":["admin","operator"],
-  "fiscal:settings:get":["admin","operator"], "fiscal:settings:save":["admin"], "fiscal:select-certificate":["admin"], "fiscal:test-certificate":["admin"],
-  "fiscal:documents:list":["admin","operator"], "fiscal:emit":["admin","operator"], "fiscal:retransmit":["admin","operator"], "fiscal:cancel":["admin"], "fiscal:print-danfe":["admin","operator"],
-  "payments:integrations:get":["admin","operator"], "payments:integrations:save":["admin"],
-  "payments:pix:create":["admin","operator"], "payments:pix:status":["admin","operator"],
-  "payments:point:create":["admin","operator"], "payments:point:status":["admin","operator"],
-  "cash:current":["admin","operator"], "cash:open":["admin","operator"], "cash:close":["admin","operator"], "cash:summary":["admin","operator"], "cash:movements":["admin","operator"], "cash:movement":["admin","operator"], "cash:sessions":["admin","operator"],
-  "audit:list":["admin"],
+const operatorPermissions:Record<string,Array<"admin"|"manager"|"operator">> = {
+  "products:list":["admin","manager","operator"], "products:list-all":["admin","manager"], "products:set-active":["admin","manager"], "products:save":["admin","manager","operator"], "products:search":["admin","manager","operator"],
+  "customers:list":["admin","manager","operator"], "customers:save":["admin","manager","operator"], "suppliers:list":["admin","manager","operator"], "suppliers:save":["admin","manager"],
+  "stock:movements":["admin","manager","operator"], "stock:adjust":["admin","manager"], "stock:insights":["admin","manager"],
+  "purchases:list":["admin","manager"], "purchases:create":["admin","manager"], "purchases:items":["admin","manager"],
+  "payables:list":["admin"], "payables:payments":["admin"], "payables:pay":["admin"], "finance:overview":["admin"], "reports:management":["admin","manager"],
+  "sales:list":["admin","manager","operator"], "sales:payment-totals":["admin","manager"], "sales:create":["admin","manager","operator"], "sales:cancel":["admin","manager","operator"], "sales:items":["admin","manager","operator"], "sales:details":["admin","manager","operator"], "sales:print-receipt":["admin","manager","operator"],
+  "sales:held:list":["admin","manager","operator"], "sales:held:save":["admin","manager","operator"], "sales:held:delete":["admin","manager","operator"],
+  "printer:settings:get":["admin","manager","operator"], "printer:settings:save":["admin"], "printer:list":["admin","manager"], "printer:open-drawer":["admin","manager","operator"],
+  "store:settings:get":["admin","manager","operator"], "store:settings:save":["admin"], "pix:qr":["admin","manager","operator"],
+  "fiscal:settings:get":["admin","manager","operator"], "fiscal:settings:save":["admin"], "fiscal:select-certificate":["admin"], "fiscal:test-certificate":["admin"],
+  "fiscal:documents:list":["admin","manager","operator"], "fiscal:emit":["admin","manager","operator"], "fiscal:retransmit":["admin","manager","operator"], "fiscal:cancel":["admin","manager"], "fiscal:print-danfe":["admin","manager","operator"],
+  "payments:integrations:get":["admin","manager","operator"], "payments:integrations:save":["admin"],
+  "payments:pix:create":["admin","manager","operator"], "payments:pix:status":["admin","manager","operator"],
+  "payments:point:create":["admin","manager","operator"], "payments:point:status":["admin","manager","operator"],
+  "cash:current":["admin","manager","operator"], "cash:open":["admin","manager","operator"], "cash:close":["admin","manager","operator"], "cash:summary":["admin","manager","operator"], "cash:movements":["admin","manager","operator"], "cash:movement":["admin","manager","operator"], "cash:sessions":["admin","manager"],
+  "audit:list":["admin","manager"],
+  "cloud:status":["admin","manager","operator"], "cloud:configure":["admin"], "cloud:sign-in":["admin"], "cloud:sign-up":["admin"],
+  "cloud:sign-out":["admin"], "cloud:tenants:list":["admin"], "cloud:company:create":["admin"],
+  "cloud:terminal:bind":["admin"], "cloud:sync:toggle":["admin"], "cloud:sync:now":["admin","manager","operator"],
+  "cloud:outbox:list":["admin"], "cloud:outbox:retry-failed":["admin"],
   "database:restore":["admin"], "database:backup":["admin"],
+  "labels:templates:list":["admin","manager","operator"], "labels:templates:save":["admin","manager"], "labels:templates:duplicate":["admin","manager"], "labels:templates:delete":["admin","manager"], "labels:templates:versions":["admin","manager","operator"], "labels:templates:import":["admin","manager"],
+  "labels:papers:list":["admin","manager","operator"], "labels:papers:save":["admin","manager"], "labels:papers:delete":["admin"],
+  "labels:printers:list":["admin","manager","operator"], "labels:printers:save":["admin","manager"],
+  "labels:calibrations:list":["admin","manager","operator"], "labels:calibrations:save":["admin","manager"],
+  "labels:automation:get":["admin","manager","operator"], "labels:automation:save":["admin"],
+  "labels:pending:list":["admin","manager","operator"], "labels:pending:update":["admin","manager","operator"],
+  "labels:notifications:list":["admin","manager","operator"], "labels:notifications:update":["admin","manager","operator"],
+  "labels:jobs:list":["admin","manager","operator"], "labels:jobs:items":["admin","manager","operator"], "labels:jobs:create":["admin","manager","operator"], "labels:jobs:update-status":["admin","manager","operator"],
+  "labels:print-html":["admin","manager","operator"], "labels:export-pdf":["admin","manager","operator"], "labels:print-calibration-test":["admin","manager"],
+  "labels:import-image":["admin","manager","operator"], "labels:export-template-file":["admin","manager","operator"], "labels:import-template-file":["admin","manager"],
+  "operators:list":["admin","manager"], "operators:create":["admin"], "operators:set-active":["admin"], "operators:change-pin":["admin"],
+  "permissions:get":["admin","manager","operator"], "permissions:get-for":["admin"], "permissions:save":["admin"],
+  "runtime:settings:get":["admin","manager","operator"], "runtime:settings:save":["admin"],
+  "intelligence:overview":["admin","manager"], "stock:forecast":["admin","manager"], "autopilot:actions":["admin","manager","operator"],
+  "pricing:simulate":["admin","manager"], "returns:list":["admin","manager","operator"], "returns:create":["admin","manager","operator"],
+  "purchase_orders:list":["admin","manager"], "purchase_orders:items":["admin","manager"], "purchase_orders:create":["admin","manager"], "purchase_orders:receive":["admin","manager"],
+  "crm:details":["admin","manager","operator"], "crm:profile:save":["admin","manager","operator"], "crm:loyalty:adjust":["admin","manager"], "crm:campaigns:list":["admin","manager"], "crm:campaigns:create":["admin","manager"],
+  "commissions:rules:list":["admin","manager"], "commissions:rules:save":["admin"], "commissions:list":["admin","manager","operator"],
+  "tasks:list":["admin","manager","operator"], "tasks:save":["admin","manager"], "tasks:update":["admin","manager","operator"],
+  "inventory:counts:list":["admin","manager","operator"], "inventory:counts:create":["admin","manager","operator"], "inventory:counts:items":["admin","manager","operator"], "inventory:counts:upsert":["admin","manager","operator"], "inventory:counts:apply":["admin","manager"],
+  "units:list":["admin","manager","operator"], "units:save":["admin"], "units:transfers:list":["admin","manager"], "units:transfers:create":["admin","manager"],
+  "catalog:media:list":["admin","manager","operator"], "catalog:media:save":["admin","manager"],
+  "audit:analytics":["admin","manager"], "approvals:resolve":["admin","manager"], "assistant:ask":["admin","manager","operator"]
 };
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
   if(event.senderFrame !== event.sender.mainFrame) throw new Error("Origem IPC não autorizada.");
@@ -102,7 +133,10 @@ function protectedHandle(channel:string, listener:(event:Electron.IpcMainInvokeE
     if(!current){sessions.delete(event.sender.id);throw new Error("Operador inativo. Entre novamente com outro usuário.");}
     sessions.set(event.sender.id,current);
     const allowed=operatorPermissions[channel]||["admin"];
-    if(!allowed.includes(current.role)) throw new Error("Seu perfil não tem permissão para esta operação.");
+    if(!allowed.includes(current.role)) {
+      db.logAccessDenied(current, channel, `Perfil ${current.role} bloqueado no IPC.`);
+      throw new Error("Seu perfil não tem permissão para esta operação.");
+    }
     return listener(event,...args);
   });
 }
@@ -136,8 +170,17 @@ app.whenReady().then(() => {
   app.on("browser-window-created", (_event, window) => { window.removeMenu(); });
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
   db = openDatabase(databasePath);
+  cloudSync = createCloudSyncManager({
+    db,
+    userDataDir: app.getPath("userData"),
+    appVersion: app.getVersion(),
+    encryptSecret,
+    decryptSecret
+  });
   registerHandlers();
   createWindow();
+  syncTimer = setInterval(() => { cloudSync.syncNow().catch(() => {}); }, 45_000);
+  app.on("before-quit", () => { if (syncTimer) clearInterval(syncTimer); });
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
@@ -176,7 +219,7 @@ function registerHandlers() {
   });
   ipcMain.handle("auth:logout", (event) => { assertMainFrame(event); sessions.delete(event.sender.id); return {success:true}; });
   protectedHandle("operators:list",()=>db.listOperators());
-  protectedHandle("operators:create",(_event,name:string,pin:string,role:"admin"|"operator")=>db.createOperator(name,pin,role));
+  protectedHandle("operators:create",(_event,name:string,pin:string,role:"admin"|"manager"|"operator",unitId?:string|null)=>db.createOperator(name,pin,role,unitId));
   protectedHandle("operators:set-active",(event,id:string,active:boolean)=>{
     const result=db.setOperatorActive(id,active);
     if(!active) for(const [webId,session] of sessions) if(session.id===id) sessions.delete(webId);
@@ -187,10 +230,13 @@ function registerHandlers() {
     for(const [webId,session] of sessions) if(session.id===id && webId!==event.sender.id) sessions.delete(webId);
     return result;
   });
-  protectedHandle("products:list", () => db.listProducts());
-  protectedHandle("products:list-all", () => db.listAllProducts());
+  protectedHandle("products:list", (event) => db.listProducts(sessions.get(event.sender.id)));
+  protectedHandle("products:list-all", (event) => db.listAllProducts(sessions.get(event.sender.id)));
+  protectedHandle("products:search", (event, query: string, category?: string, limit?: number, offset?: number) =>
+    db.platform.searchProductsFast(query, category, limit, offset, sessions.get(event.sender.id))
+  );
   protectedHandle("products:set-active", (_event, id:string, active:boolean) => db.setProductActive(id,active));
-  protectedHandle("products:save", (_event, product) => db.saveProduct(product));
+  protectedHandle("products:save", (event, product) => db.saveProduct(product, sessions.get(event.sender.id)));
   protectedHandle("customers:list", () => db.listCustomers());
   protectedHandle("customers:save", (event, person) => db.saveCustomer(person, sessions.get(event.sender.id)!));
   protectedHandle("suppliers:list", () => db.listSuppliers());
@@ -209,7 +255,7 @@ function registerHandlers() {
   protectedHandle("sales:list", () => db.listSales());
   protectedHandle("sales:payment-totals", () => db.paymentTotals());
   protectedHandle("sales:create", (event, sale) => db.createSale(sale, sessions.get(event.sender.id)!));
-  protectedHandle("sales:cancel", (event, saleId: string, reason: string) => db.cancelSale(saleId, reason, sessions.get(event.sender.id)!));
+  protectedHandle("sales:cancel", (event, saleId: string, reason: string, supervisorPin?: string) => db.cancelSale(saleId, reason, sessions.get(event.sender.id)!, supervisorPin));
   protectedHandle("sales:items", (_event, saleId: string) => db.listSaleItems(saleId));
   protectedHandle("sales:details", (_event, saleId: string) => db.getSaleDetails(saleId));
   protectedHandle("sales:held:list", () => db.listHeldSales());
@@ -828,6 +874,19 @@ function registerHandlers() {
   protectedHandle("cash:summary", () => db.cashSummary());
   protectedHandle("cash:movements", () => db.listCashMovements());
   protectedHandle("cash:movement", (event, type:string, amount:number, reason:string) => db.cashMovement(type,amount,reason,sessions.get(event.sender.id)!));
+  protectedHandle("cloud:status", () => cloudSync.getStatus());
+  protectedHandle("cloud:configure", (_event, supabaseUrl: string, supabaseAnonKey?: string) => cloudSync.configure(supabaseUrl, supabaseAnonKey));
+  protectedHandle("cloud:sign-in", (_event, email: string, password: string) => cloudSync.signIn(email, password));
+  protectedHandle("cloud:sign-up", (_event, email: string, password: string) => cloudSync.signUp(email, password));
+  protectedHandle("cloud:sign-out", () => cloudSync.signOut());
+  protectedHandle("cloud:tenants:list", () => cloudSync.listTenants());
+  protectedHandle("cloud:company:create", (_event, input: { legalName: string; tradeName: string; taxDocument?: string; branchName?: string }) => cloudSync.createCompany(input));
+  protectedHandle("cloud:terminal:bind", (_event, input: any) => cloudSync.bindTerminal(input));
+  protectedHandle("cloud:sync:toggle", (_event, enabled: boolean) => cloudSync.setSyncEnabled(enabled));
+  protectedHandle("cloud:sync:now", () => cloudSync.syncNow());
+  protectedHandle("cloud:outbox:list", (_event, limit?: number) => cloudSync.listOutbox(limit));
+  protectedHandle("cloud:outbox:retry-failed", () => cloudSync.retryFailed());
+
   protectedHandle("database:restore", async () => {
     const result = await dialog.showOpenDialog(mainWindow!, {
       title: "Selecionar backup para restauração",
@@ -871,4 +930,180 @@ function registerHandlers() {
     await db.backup(result.filePath);
     return { canceled: false, filePath: result.filePath };
   });
+
+  // --- Labels Module IPC ---
+  protectedHandle("labels:templates:list", () => db.labels.listTemplates());
+  protectedHandle("labels:templates:save", (event, input) => db.labels.saveTemplate(input, sessions.get(event.sender.id)));
+  protectedHandle("labels:templates:duplicate", (event, id: string) => db.labels.duplicateTemplate(id, sessions.get(event.sender.id)));
+  protectedHandle("labels:templates:delete", (_event, id: string) => db.labels.deleteTemplate(id));
+  protectedHandle("labels:templates:versions", (_event, templateId: string) => db.labels.getTemplateVersions(templateId));
+  protectedHandle("labels:templates:import", (event, rawJson: string) => db.labels.importTemplatePayload(rawJson, sessions.get(event.sender.id)));
+
+  protectedHandle("labels:papers:list", () => db.labels.listPaperProfiles());
+  protectedHandle("labels:papers:save", (_event, input) => db.labels.savePaperProfile(input));
+  protectedHandle("labels:papers:delete", (_event, id: string) => db.labels.deletePaperProfile(id));
+
+  protectedHandle("labels:printers:list", () => db.labels.listPrinterProfiles());
+  protectedHandle("labels:printers:save", (_event, input) => db.labels.savePrinterProfile(input));
+
+  protectedHandle("labels:calibrations:list", () => db.labels.listCalibrations());
+  protectedHandle("labels:calibrations:save", (event, input) => db.labels.saveCalibration(input, sessions.get(event.sender.id)));
+
+  protectedHandle("labels:automation:get", () => db.labels.getAutomationRules());
+  protectedHandle("labels:automation:save", (_event, input) => db.labels.saveAutomationRules(input));
+
+  protectedHandle("labels:pending:list", (_event, filters) => db.labels.listPendingItems(filters));
+  protectedHandle("labels:pending:update", (_event, id: string, patch) => db.labels.updatePendingItem(id, patch));
+
+  protectedHandle("labels:notifications:list", (_event, includeResolved?: boolean) => db.labels.listNotifications(includeResolved));
+  protectedHandle("labels:notifications:update", (_event, id: string, status) => db.labels.updateNotificationStatus(id, status));
+
+  protectedHandle("labels:jobs:list", (_event, limit?: number) => db.labels.listPrintJobs(limit));
+  protectedHandle("labels:jobs:items", (_event, jobId: string) => db.labels.getPrintJobItems(jobId));
+  protectedHandle("labels:jobs:create", (event, input) => db.labels.createPrintJob(input, sessions.get(event.sender.id)));
+  protectedHandle("labels:jobs:update-status", (_event, jobId: string, status, errorMessage?: string | null) =>
+    db.labels.updatePrintJobStatus(jobId, status, errorMessage)
+  );
+
+  protectedHandle("labels:print-html", async (_event, payload: { jobId?: string; html: string; pageWidthMm: number; pageHeightMm: number; printerName?: string; silent?: boolean; copies?: number }) => {
+    if (payload.jobId) {
+      db.labels.updatePrintJobStatus(payload.jobId, "sent", null);
+    }
+    const res = await printLabelHtml(payload);
+    if (payload.jobId) {
+      if (res.success) {
+        db.labels.updatePrintJobStatus(payload.jobId, "completed", null);
+      } else {
+        db.labels.updatePrintJobStatus(payload.jobId, "failed", res.error || "Falha na impressão.");
+      }
+    }
+    return res;
+  });
+
+  protectedHandle("labels:export-pdf", (_event, payload: { html: string; pageWidthMm: number; pageHeightMm: number; defaultFilename?: string }) =>
+    exportLabelPdf(mainWindow, payload)
+  );
+
+  protectedHandle("labels:print-calibration-test", async (_event, params) => {
+    const html = buildCalibrationTestHtml(params);
+    return printLabelHtml({
+      html,
+      pageWidthMm: Number(params.pageWidthMm || 86),
+      pageHeightMm: Number(params.pageHeightMm || 29),
+      printerName: params.printerName || "",
+      silent: Boolean(params.silent && params.printerName),
+      copies: 1
+    });
+  });
+
+  protectedHandle("labels:import-image", async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Importar imagem de etiqueta de referência",
+      properties: ["openFile"],
+      filters: [{ name: "Imagens (PNG, JPG, JPEG, WEBP)", extensions: ["png", "jpg", "jpeg", "webp"] }]
+    });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    const filePath = result.filePaths[0];
+    const stat = fs.statSync(filePath);
+    if (stat.size > 15 * 1024 * 1024) throw new Error("Imagem muito grande (limite 15 MB).");
+    const ext = path.extname(filePath).toLowerCase().replace(".", "");
+    const mime = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+    const base64 = fs.readFileSync(filePath).toString("base64");
+    return { canceled: false, fileName: path.basename(filePath), dataUrl: `data:${mime};base64,${base64}` };
+  });
+
+  protectedHandle("labels:export-template-file", async (_event, payload: { fileName: string; content: string }) => {
+    const result = await dialog.showSaveDialog(mainWindow!, {
+      title: "Exportar modelo de etiqueta",
+      defaultPath: payload.fileName || "modelo-etiqueta.smkon-label.json",
+      filters: [{ name: "Modelo SMKON", extensions: ["json", "smkon-label.json"] }]
+    });
+    if (result.canceled || !result.filePath) return { canceled: true };
+    fs.writeFileSync(result.filePath, payload.content, "utf8");
+    return { canceled: false, filePath: result.filePath };
+  });
+
+  protectedHandle("labels:import-template-file", async (event) => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Importar modelo de etiqueta",
+      properties: ["openFile"],
+      filters: [{ name: "Modelo SMKON JSON", extensions: ["json"] }]
+    });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    const raw = fs.readFileSync(result.filePaths[0], "utf8");
+    if (raw.length > 5 * 1024 * 1024) throw new Error("Arquivo de modelo excede o limite de 5 MB.");
+    const saved = db.labels.importTemplatePayload(raw, sessions.get(event.sender.id));
+    return { canceled: false, template: saved };
+  });
+
+  // --- Platform Evolution IPC ---
+  protectedHandle("permissions:get", (event) => db.getOperatorEffectivePermissions(sessions.get(event.sender.id)!));
+  protectedHandle("permissions:get-for", (_event, operatorId: string) => {
+    const op = db.getOperatorSession(operatorId) as OperatorSession | null;
+    if (!op) throw new Error("Operador não encontrado.");
+    return db.getOperatorEffectivePermissions(op);
+  });
+  protectedHandle("permissions:save", (event, operatorId: string, input: any) =>
+    db.saveOperatorCustomPermissions(operatorId, input, sessions.get(event.sender.id)!)
+  );
+
+  protectedHandle("runtime:settings:get", () => db.platform.getSystemRuntimeSettings());
+  protectedHandle("runtime:settings:save", (event, input) => db.platform.saveSystemRuntimeSettings(input, sessions.get(event.sender.id)!));
+
+  protectedHandle("intelligence:overview", (event, fromDate: string, toDate: string) =>
+    db.platform.getCommercialIntelligence(fromDate, toDate, sessions.get(event.sender.id)!)
+  );
+  protectedHandle("stock:forecast", (event, daysWindow?: number) =>
+    db.platform.getSmartDemandForecast(daysWindow, sessions.get(event.sender.id)!)
+  );
+  protectedHandle("autopilot:actions", (event) => db.platform.getAutopilotActions(sessions.get(event.sender.id)!));
+  protectedHandle("pricing:simulate", (event, input) => db.platform.simulatePricing(input, sessions.get(event.sender.id)!));
+
+  protectedHandle("returns:list", (event) => db.platform.listReturns(sessions.get(event.sender.id)!));
+  protectedHandle("returns:create", (event, input) => db.platform.createReturn(input, sessions.get(event.sender.id)!));
+
+  protectedHandle("purchase_orders:list", (event) => db.platform.listPurchaseOrders(sessions.get(event.sender.id)!));
+  protectedHandle("purchase_orders:items", (event, orderId: string) => db.platform.getPurchaseOrderItems(orderId, sessions.get(event.sender.id)!));
+  protectedHandle("purchase_orders:create", (event, input) => db.platform.createPurchaseOrder(input, sessions.get(event.sender.id)!));
+  protectedHandle("purchase_orders:receive", (event, orderId: string, items) => db.platform.receivePurchaseOrder(orderId, items, sessions.get(event.sender.id)!));
+
+  protectedHandle("crm:details", (_event, customerId: string) => db.platform.getCustomerCrmDetails(customerId));
+  protectedHandle("crm:profile:save", (_event, customerId: string, input) => db.platform.saveCustomerCrmProfile(customerId, input));
+  protectedHandle("crm:loyalty:adjust", (_event, customerId: string, kind, points: number, reason: string) =>
+    db.platform.adjustLoyaltyPoints(customerId, kind, points, reason)
+  );
+  protectedHandle("crm:campaigns:list", (event) => db.platform.listCrmCampaigns(sessions.get(event.sender.id)!));
+  protectedHandle("crm:campaigns:create", (event, input) => db.platform.createCrmCampaign(input, sessions.get(event.sender.id)!));
+
+  protectedHandle("commissions:rules:list", (event) => db.platform.listCommissionRules(sessions.get(event.sender.id)!));
+  protectedHandle("commissions:rules:save", (event, input) => db.platform.saveCommissionRule(input, sessions.get(event.sender.id)!));
+  protectedHandle("commissions:list", (event) => db.platform.listCommissionEntries(sessions.get(event.sender.id)!));
+
+  protectedHandle("tasks:list", (event) => db.platform.listTasks(sessions.get(event.sender.id)!));
+  protectedHandle("tasks:save", (event, input) => db.platform.saveTask(input, sessions.get(event.sender.id)!));
+  protectedHandle("tasks:update", (event, id: string, status, notes?: string) =>
+    db.platform.updateTaskStatus(id, status, notes, sessions.get(event.sender.id)!)
+  );
+
+  protectedHandle("inventory:counts:list", () => db.platform.listInventoryCounts());
+  protectedHandle("inventory:counts:create", (event, input) => db.platform.createInventoryCount(input, sessions.get(event.sender.id)!));
+  protectedHandle("inventory:counts:items", (_event, countId: string) => db.platform.getInventoryCountItems(countId));
+  protectedHandle("inventory:counts:upsert", (_event, countId: string, productId: string, countedQty: number) =>
+    db.platform.upsertInventoryCountItem(countId, productId, countedQty)
+  );
+  protectedHandle("inventory:counts:apply", (event, countId: string) => db.platform.applyInventoryCount(countId, sessions.get(event.sender.id)!));
+
+  protectedHandle("units:list", () => db.platform.listUnits());
+  protectedHandle("units:save", (event, input) => db.platform.saveUnit(input, sessions.get(event.sender.id)!));
+  protectedHandle("units:transfers:list", (event) => db.platform.listStockTransfers(sessions.get(event.sender.id)!));
+  protectedHandle("units:transfers:create", (event, input) => db.platform.createStockTransfer(input, sessions.get(event.sender.id)!));
+
+  protectedHandle("catalog:media:list", (_event, productId?: string) => db.platform.listProductMedia(productId));
+  protectedHandle("catalog:media:save", (_event, productId: string, dataUrl: string, isPrimary?: boolean) =>
+    db.platform.saveProductMedia(productId, dataUrl, isPrimary)
+  );
+
+  protectedHandle("audit:analytics", (event) => db.platform.getAuditAnalytics(sessions.get(event.sender.id)!));
+  protectedHandle("approvals:resolve", (event, id: string, decision) => db.platform.resolveApprovalRequest(id, decision, sessions.get(event.sender.id)!));
+  protectedHandle("assistant:ask", (event, question: string) => db.platform.askSmartAssistant(question, sessions.get(event.sender.id)!));
 }

@@ -196,3 +196,44 @@ export type AuditLogEntry = {
   details: string;
   created_at: string;
 };
+
+export type CloudStatus = {
+  configured: boolean;
+  supabaseUrl: string;
+  hasAnonKey: boolean;
+  authenticated: boolean;
+  userEmail: string;
+  companyId: string | null;
+  companyName: string | null;
+  branchId: string | null;
+  branchName: string | null;
+  terminalId: string | null;
+  terminalCode: string | null;
+  installationId: string;
+  syncEnabled: boolean;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  outbox: { pending: number; failed: number; synced: number; total: number };
+};
+
+export type CloudTenant = {
+  id: string;
+  legal_name: string;
+  trade_name: string;
+  tax_document: string | null;
+  status: string;
+  role: string;
+  branches: Array<{ id: string; company_id: string; code: string; name: string; status: string }>;
+};
+
+export type SyncOutboxItem = {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  operation: string;
+  status: "pending" | "processing" | "synced" | "failed";
+  attempt_count: number;
+  last_error: string | null;
+  occurred_at: string;
+  synced_at: string | null;
+};
