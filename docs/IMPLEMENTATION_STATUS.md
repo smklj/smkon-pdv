@@ -1,20 +1,19 @@
 # SMKON PDV — plano de conclusão SaaS
 
-Atualizado em 04/12/2026. Este documento distingue código já presente na branch de trabalho, integração ainda incompleta e validações que exigem execução no Windows.
+Atualizado em 11/12/2026. Este documento separa o que está versionado na branch do que foi verificado em execução. A branch ainda não foi integrada à main.
 
 ## Etapa 1 — Fundação e ambiente
 
 **Implementado**
-- Projeto Supabase de produção conectado e schema multi-tenant criado.
-- RLS habilitado nas oito tabelas SaaS.
-- Branch `feat/supabase-saas-foundation` contém migrations, tipos e documentação.
+- A branch `feat/supabase-saas-foundation` contém migration, tipos e documentação para o schema multi-tenant.
+- A migration define oito tabelas SaaS e políticas RLS; o estado atual no banco não pôde ser revalidado porque o projeto `smkon-pdv-prod` foi encontrado como `INACTIVE` na auditoria de 11/12/2026.
 - Dependência `@supabase/supabase-js` adicionada ao `package.json`.
 - Arquitetura preserva SQLite como banco operacional local; Supabase é identidade e backend SaaS.
 - Cloudflare foi auditado. O Worker existente `smkon` não será sobrescrito.
 
 **Pendente**
-- Atualizar/confirmar `package-lock.json` a partir do ambiente local e commitar o lockfile.
-- Executar `npm ci`, `npm run typecheck` e `npm run build`.
+- Atualizar `package-lock.json` a partir do manifesto atual e commitar os dois arquivos juntos; o lockfile ainda não contém `@supabase/supabase-js`.
+- Executar `npm ci`, `npm run typecheck` e `npm run build` depois de corrigir o lockfile.
 - Fazer backup validado do banco local antes de qualquer migração de dados.
 - Confirmar exposição da API Data do schema `public` no projeto Supabase.
 
@@ -44,13 +43,13 @@ Atualizado em 04/12/2026. Este documento distingue código já presente na branc
 
 **Pendente — bloqueador de produção**
 - Completar a cobertura de produtores: cadastro/edição de produtos, clientes, fornecedores, despesas e documentos fiscais ainda não estão todos ligados à outbox.
-- Revisar os eventos já conectados com testes reais de transação/rollback; a alteração foi feita por inspeção do código, ainda sem execução de testes no Windows.
+- Revisar os eventos já conectados com testes reais de transação/rollback; a cobertura foi identificada por inspeção estática e ainda não foi validada em execução no Windows.
 - Definir payloads versionados e estratégia de conflito por entidade.
 - Manter dados financeiros e fiscais append-only; correções devem gerar eventos compensatórios.
 - Implementar cursor de download e reconciliação do estado remoto.
 - Testar duplicidade, falha de rede, retomada offline, concorrência e isolamento entre empresas.
 
-A fila e o dispatcher não significam que as operações comerciais já estejam sincronizando: sem produtores transacionais, não há eventos comerciais a enviar.
+A fila e o dispatcher não significam sincronização comercial completa: parte dos produtores já existe, mas a cobertura ainda é incompleta e o envio atual percorre eventos individualmente.
 
 ## Etapa 4 — Licença, segurança e produção
 
@@ -69,9 +68,9 @@ A fila e o dispatcher não significam que as operações comerciais já estejam 
 
 ## Comandos locais de validação
 
-Após sincronizar a branch:
+Após atualizar o lockfile com `npm install --package-lock-only` e sincronizar a branch:
 ```powershell
-npm install
+npm ci
 npm run typecheck
 npm run build
 ```
