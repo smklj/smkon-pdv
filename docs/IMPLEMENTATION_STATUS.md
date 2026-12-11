@@ -12,8 +12,8 @@ Atualizado em 11/12/2026. Este documento separa o que está versionado na branch
 - Cloudflare foi auditado. O Worker existente `smkon` não será sobrescrito.
 
 **Pendente**
-- Atualizar `package-lock.json` a partir do manifesto atual e commitar os dois arquivos juntos; o lockfile ainda não contém `@supabase/supabase-js`.
-- Executar `npm ci`, `npm run typecheck` e `npm run build` depois de corrigir o lockfile.
+- O `package-lock.json` agora contém `@supabase/supabase-js` e seus metadados de dependência; a correspondência entre dependências do manifesto e lockfile foi conferida estaticamente.
+- Executar e aprovar `npm ci`, typecheck, build e testes automatizados no workflow Windows.
 - Fazer backup validado do banco local antes de qualquer migração de dados.
 - Confirmar exposição da API Data do schema `public` no projeto Supabase.
 
@@ -42,8 +42,11 @@ Atualizado em 11/12/2026. Este documento separa o que está versionado na branch
 - Eventos de venda criada/cancelada, compra recebida, movimentação de estoque, abertura/fechamento de caixa, suprimento/sangria e pagamento de parcela são adicionados à outbox dentro das respectivas transações SQLite quando a instalação já está vinculada a um tenant.
 
 **Pendente — bloqueador de produção**
-- Completar a cobertura de produtores: cadastro/edição de produtos, clientes, fornecedores, despesas e documentos fiscais ainda não estão todos ligados à outbox.
-- Revisar os eventos já conectados com testes reais de transação/rollback; a cobertura foi identificada por inspeção estática e ainda não foi validada em execução no Windows.
+- Produtos (criar/editar/ativar/desativar), clientes e fornecedores agora enfileiram snapshots na mesma transação SQLite da gravação.
+- Emissão/atualização e cancelamento de documento fiscal agora também enfileiram evento na mesma transação; XML fiscal pode aumentar o payload e precisa ser monitorado no uso real.
+- Não existe atualmente uma entidade/tabela independente de despesas no SQLite; a visão de despesas deriva dos pagamentos de parcelas de compras. Não criar produtor fictício: se o produto passar a permitir despesas avulsas, implementar entidade e evento próprios.
+- Foi adicionado teste de regressão SQLite para produtores de produto/cliente/fornecedor e rollback de produto duplicado; aguarda execução no CI Windows.
+- Revisar todos os demais produtores com testes reais de transação/rollback.
 - Definir payloads versionados e estratégia de conflito por entidade.
 - Manter dados financeiros e fiscais append-only; correções devem gerar eventos compensatórios.
 - Implementar cursor de download e reconciliação do estado remoto.
@@ -68,11 +71,12 @@ A fila e o dispatcher não significam sincronização comercial completa: parte 
 
 ## Comandos locais de validação
 
-Após atualizar o lockfile com `npm install --package-lock-only` e sincronizar a branch:
+Após sincronizar a branch:
 ```powershell
 npm ci
 npm run typecheck
 npm run build
+npm test
 ```
 
 Se o typecheck/build passarem, executar o PDV em modo de desenvolvimento e validar o fluxo local antes de qualquer release. Não usar `npm audit fix --force`: a saída anterior indicou mudanças breaking no electron-builder.
