@@ -817,25 +817,45 @@ export function openDatabase(filename: string) {
       c_stat?:string|null; x_motivo?:string|null; protocol?:string|null; qr_code_url?:string|null; xml_content?:string|null;
     }) => {
       const id = doc.id || randomUUID();
-      const existing = doc.id ? db.prepare("SELECT id FROM fiscal_documents WHERE id=?").get(id) : null;
-      if (existing) {
-        db.prepare(`UPDATE fiscal_documents SET tp_emis=?,status=?,c_stat=?,x_motivo=?,protocol=?,qr_code_url=?,xml_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
-          .run(doc.tp_emis, doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null, id);
-      } else {
-        db.prepare(`INSERT INTO fiscal_documents (id,sale_id,sale_number,chave,serie,number,environment,tp_emis,status,c_stat,x_motivo,protocol,qr_code_url,xml_content)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-            id, doc.sale_id, doc.sale_number, doc.chave, doc.serie, doc.number, doc.environment, doc.tp_emis,
-            doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null
-          );
-      }
-      return db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+      const tx=db.transaction(() => {
+        const existing = doc.id ? db.prepare("SELECT id FROM fiscal_documents WHERE id=?").get(id) : null;
+        if (existing) {
+          db.prepare(`UPDATE fiscal_documents SET tp_emis=?,status=?,c_stat=?,x_motivo=?,protocol=?,qr_code_url=?,xml_content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+            .run(doc.tp_emis, doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null, id);
+        } else {
+          db.prepare(`INSERT INTO fiscal_documents (id,sale_id,sale_number,chave,serie,number,environment,tp_emis,status,c_stat,x_motivo,protocol,qr_code_url,xml_content)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+              id, doc.sale_id, doc.sale_number, doc.chave, doc.serie, doc.number, doc.environment, doc.tp_emis,
+              doc.status, doc.c_stat || null, doc.x_motivo || null, doc.protocol || null, doc.qr_code_url || null, doc.xml_content || null
+            );
+        }
+        const saved = db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+        // Fiscal records are append-only at the cloud event layer; status corrections
+        // are represented as a new upsert snapshot while SQLite remains authoritative.
+        enqueueForCurrentTenant("fiscal_document",id,{id,saleId:doc.sale_id,saleNumber:doc.sale_number,
+          chave:doc.chave,serie:doc.serie,number:doc.number,environment:doc.environment,tpEmis:doc.tp_emis,
+          status:doc.status,cStat:doc.c_stat??null,motivo:doc.x_motivo??null,protocol:doc.protocol??null,
+          qrCodeUrl:doc.qr_code_url??null,xmlContent:doc.xml_content??null});
+        return saved;
+      });
+      return tx();
     },
     markFiscalDocumentCancelled: (id:string, cancelProtocol:string|null, reason:string, operator:OperatorIdentity) => {
-      db.prepare("UPDATE fiscal_documents SET status='cancelled',cancel_protocol=?,cancel_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
-        .run(cancelProtocol, reason.trim(), id);
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-        .run(randomUUID(),"fiscal_document",id,"fiscal.cancelled",JSON.stringify({cancelProtocol,reason:reason.trim(),operator:operator.name}));
-      return db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+      const tx=db.transaction(() => {
+        db.prepare("UPDATE fiscal_documents SET status='cancelled',cancel_protocol=?,cancel_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+          .run(cancelProtocol, reason.trim(), id);
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),"fiscal_document",id,"fiscal.cancelled",JSON.stringify({cancelProtocol,reason:reason.trim(),operator:operator.name}));
+        const saved=db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any;
+        if(!saved) throw new Error("Documento fiscal não encontrado.");
+        enqueueForCurrentTenant("fiscal_document",id,{id,saleId:saved.sale_id,saleNumber:saved.sale_number,
+          chave:saved.chave,serie:saved.serie,number:saved.number,environment:saved.environment,tpEmis:saved.tp_emis,
+          status:saved.status,cStat:saved.c_stat??null,motivo:saved.x_motivo??null,protocol:saved.protocol??null,
+          cancelProtocol:saved.cancel_protocol??null,cancelReason:saved.cancel_reason??null,
+          qrCodeUrl:saved.qr_code_url??null,xmlContent:saved.xml_content??null});
+        return saved;
+      });
+      return tx();
     },
     getSaleForFiscal: (saleId:string) => {
       const sale = db.prepare("SELECT * FROM sales WHERE id=?").get(saleId) as any;
