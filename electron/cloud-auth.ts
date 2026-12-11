@@ -232,7 +232,7 @@ export async function uploadCloudEvents(events: PendingCloudEvent[]): Promise<{
         payload,
         client_event_id: event.client_event_id,
         client_created_at: createdAt.toISOString()
-      }, { onConflict: "client_event_id", ignoreDuplicates: true });
+      }, { onConflict: "company_id,client_event_id", ignoreDuplicates: true });
       if (error) throw new Error(error.message);
       accepted.push(event.id);
     } catch (error) {
