@@ -430,7 +430,7 @@ export function openDatabase(filename: string) {
       if(!operator) throw new Error("Operador não encontrado.");
       if(operator.role==="admin" && active===false && (db.prepare("SELECT COUNT(*) AS n FROM operators WHERE role='admin' AND active=1").get() as {n:number}).n<=1) throw new Error("Não é possível inativar o último administrador ativo.");
       db.prepare("UPDATE operators SET active=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(active?1:0,id);
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,active?"operator.activated":"operator.deactivated","{}");
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,active?"operator.activated":"operator.deactivated",JSON.stringify({actor:actor?{id:actor.id,name:actor.name}:null}));
       return {success:true,active};
     },
     changeOperatorPin: (id:string,pin:string,actor?:OperatorIdentity) => {
