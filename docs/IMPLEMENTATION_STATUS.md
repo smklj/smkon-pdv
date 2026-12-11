@@ -94,3 +94,14 @@ As quatro etapas só podem ser marcadas como concluídas depois de: lockfile rep
 - A inbox não aplica eventos automaticamente nas tabelas de domínio. Reconciliação visual e política de conflito por agregado continuam pendentes porque a tabela remota atual é um log de eventos aceitos, não uma projeção canônica do estado de produtos, vendas, estoque, caixa ou documentos fiscais.
 - Teste automatizado cobre deduplicação, persistência do cursor, leitura da inbox e rejeição de página fora do tenant.
 - CI Windows está executando para validar typecheck, build e testes; não declarar aprovado até o resultado final.
+
+
+## Gestão de usuários (dezembro de 2026)
+- Cadastro e edição de usuários locais com perfil administrador ou operador.
+- Permissões adicionais por módulo para operadores: produtos, estoque, fornecedores, compras, financeiro, relatórios e fiscal avançado.
+- Autorização conferida no processo principal do Electron por canal IPC; ocultar itens de navegação é apenas uma camada de interface.
+- Registro do último acesso, redefinição de PIN, ativação/inativação e auditoria de alterações.
+- PIN continua armazenado com scrypt e salt individual; PINs duplicados são rejeitados.
+- Migração SQLite aditiva para permissões e último acesso; usuários existentes permanecem com as permissões padrão atuais.
+- A desativação do último administrador ativo e o rebaixamento do último administrador ativo são bloqueados.
+- Testes automatizados cobrem permissões persistidas, último acesso, inativação e proteção do administrador principal.
