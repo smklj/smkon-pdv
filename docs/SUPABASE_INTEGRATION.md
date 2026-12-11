@@ -38,7 +38,7 @@ A aplicação efetiva e o estado atual dessas estruturas precisam ser confirmado
 - Há dispatcher periódico e envio autenticado para `sync_events`; o envio atual percorre os eventos individualmente, não deve ser descrito como batch transacional.
 - Eventos de venda, compra, estoque, caixa e pagamento de parcela já existem; agora produtos, clientes, fornecedores e documentos fiscais também enfileiram snapshots dentro da transação SQLite.
 - A sincronização de despesas avulsas não está implementada porque o banco atual não possui entidade/tabela independente de despesas; a visão financeira atual deriva pagamentos de parcelas de compras.
-- Foi adicionado teste automatizado para validar os produtores de produto/cliente/fornecedor e garantir que uma gravação de produto com SKU duplicado não deixe evento órfão na outbox. O teste ainda aguarda execução no CI Windows.
+- Teste automatizado aprovado no CI Windows: produtores de produto/cliente/fornecedor e rollback de SKU duplicado sem evento órfão.
 - Não há sincronização bidirecional completa nem política de conflito por entidade validada.
 - A autenticação SaaS é separada do PIN local do PDV.
 - O módulo de autenticação foi ajustado para permitir nova tentativa de restauração de sessão depois de uma falha transitória/offline. A validação automatizada ainda precisa ser executada no CI.
