@@ -13,7 +13,7 @@ Atualizado em 11/12/2026. Este documento separa o que está versionado na branch
 
 **Pendente**
 - O `package-lock.json` agora contém `@supabase/supabase-js` e seus metadados de dependência; a correspondência entre dependências do manifesto e lockfile foi conferida estaticamente.
-- Executar e aprovar `npm ci`, typecheck, build e testes automatizados no workflow Windows.
+- Workflow Windows #3 aprovado: `npm ci`, typecheck, build e teste automatizado de outbox passaram em 11/12/2026.
 - Fazer backup validado do banco local antes de qualquer migração de dados.
 - Confirmar exposição da API Data do schema `public` no projeto Supabase.
 
@@ -45,7 +45,7 @@ Atualizado em 11/12/2026. Este documento separa o que está versionado na branch
 - Produtos (criar/editar/ativar/desativar), clientes e fornecedores agora enfileiram snapshots na mesma transação SQLite da gravação.
 - Emissão/atualização e cancelamento de documento fiscal agora também enfileiram evento na mesma transação; XML fiscal pode aumentar o payload e precisa ser monitorado no uso real.
 - Não existe atualmente uma entidade/tabela independente de despesas no SQLite; a visão de despesas deriva dos pagamentos de parcelas de compras. Não criar produtor fictício: se o produto passar a permitir despesas avulsas, implementar entidade e evento próprios.
-- Foi adicionado teste de regressão SQLite para produtores de produto/cliente/fornecedor e rollback de produto duplicado; aguarda execução no CI Windows.
+- Teste de regressão SQLite aprovado no CI Windows: produtos, clientes e fornecedores geram eventos; falha por SKU duplicado não deixa evento órfão.
 - Revisar todos os demais produtores com testes reais de transação/rollback.
 - Definir payloads versionados e estratégia de conflito por entidade.
 - Manter dados financeiros e fiscais append-only; correções devem gerar eventos compensatórios.
