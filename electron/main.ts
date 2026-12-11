@@ -4,7 +4,7 @@ import fs from "node:fs";
 import Database from "better-sqlite3";
 import QRCode from "qrcode";
 import { openDatabase } from "./store";
-import { registerCloudAuthHandlers, uploadCloudEvents } from "./cloud-auth";
+import { registerCloudAuthHandlers, uploadCloudEvents, downloadCloudEvents } from "./cloud-auth";
 import { buildPixPayload } from "./pix";
 import { buildCashDrawerCommand, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
 import {
@@ -134,27 +134,39 @@ function createWindow() {
 
 
 let cloudSyncInProgress = false;
-async function runCloudSyncOnce(): Promise<{accepted:number;failed:number;skipped?:string}> {
-  if (cloudSyncInProgress) return { accepted:0, failed:0, skipped:"already_running" };
+async function runCloudSyncOnce(): Promise<{accepted:number;failed:number;downloaded:number;hasMore?:boolean;skipped?:string}> {
+  if (cloudSyncInProgress) return { accepted:0, failed:0, downloaded:0, skipped:"already_running" };
   cloudSyncInProgress = true;
   try {
     const context = db.getSyncContext() as {
       company_id:string|null; branch_id:string|null; terminal_id:string|null;
     };
     if (!context?.company_id || !context.branch_id || !context.terminal_id) {
-      return { accepted:0, failed:0, skipped:"terminal_not_bound" };
+      return { accepted:0, failed:0, downloaded:0, skipped:"terminal_not_bound" };
     }
+
+    // Upload is best-effort; a branch with no pending writes still downloads remote events.
     const pending = db.listPendingSyncEvents(100,context.company_id,context.branch_id,context.terminal_id) as Array<{
       id:string;client_event_id:string;company_id:string;branch_id:string;terminal_id:string|null;
       entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;created_at:string;
     }>;
-    if (!pending.length) return { accepted:0, failed:0 };
-    const result = await uploadCloudEvents(pending);
-    if (result.accepted.length) db.markSyncEventsSynced(result.accepted);
-    for (const failure of result.failed) db.markSyncEventFailed(failure.id,failure.message);
-    return { accepted:result.accepted.length, failed:result.failed.length };
+    const upload = pending.length ? await uploadCloudEvents(pending) : {accepted:[],failed:[]};
+    if (upload.accepted.length) db.markSyncEventsSynced(upload.accepted);
+    for (const failure of upload.failed) db.markSyncEventFailed(failure.id,failure.message);
+
+    const cursor = db.getSyncPullCursor(context.company_id,context.branch_id) as
+      {last_server_received_at:string;last_server_event_id:string}|null;
+    const page = await downloadCloudEvents(context.company_id,context.branch_id,
+      cursor ? {server_received_at:cursor.last_server_received_at,id:cursor.last_server_event_id} : null,200);
+    const persisted = db.persistRemoteSyncPage(context.company_id,context.branch_id,page.events,page.nextCursor);
+    return {
+      accepted:upload.accepted.length,
+      failed:upload.failed.length,
+      downloaded:persisted.inserted,
+      hasMore:page.hasMore
+    };
   } catch (error) {
-    return { accepted:0, failed:0, skipped:error instanceof Error ? error.message : "sync_failed" };
+    return { accepted:0, failed:0, downloaded:0, skipped:error instanceof Error ? error.message : "sync_failed" };
   } finally {
     cloudSyncInProgress = false;
   }
@@ -168,6 +180,8 @@ app.whenReady().then(() => {
   registerHandlers();
   registerCloudAuthHandlers();
   ipcMain.handle("sync:run-now", async (event) => { assertMainFrame(event); return runCloudSyncOnce(); });
+  ipcMain.handle("sync:inbox:list", (event) => { assertMainFrame(event); return db.listRemoteSyncInbox(100); });
+  ipcMain.handle("sync:inbox:stats", (event) => { assertMainFrame(event); return db.getSyncInboxStats(); });
   setInterval(() => { void runCloudSyncOnce(); }, 30_000);
   createWindow();
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
