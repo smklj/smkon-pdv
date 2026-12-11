@@ -31,7 +31,7 @@ type HeldSaleInput = {
   discountAmount?: number;
   notes?: string;
 };
-type OperatorIdentity = { id:string; name:string; role:"admin"|"operator" };
+type OperatorIdentity = { id:string; name:string; role:"admin"|"operator"; permissions?:string[]|null };
 
 export function openDatabase(filename: string) {
   const db = new Database(filename);
@@ -198,6 +198,10 @@ export function openDatabase(filename: string) {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
   `);
+  const operatorColumns = db.prepare("PRAGMA table_info(operators)").all() as Array<{name:string}>;
+  if (!operatorColumns.some(column => column.name === "permissions_json")) db.exec("ALTER TABLE operators ADD COLUMN permissions_json TEXT");
+  if (!operatorColumns.some(column => column.name === "last_login_at")) db.exec("ALTER TABLE operators ADD COLUMN last_login_at TEXT");
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS sync_context (
       id INTEGER PRIMARY KEY CHECK(id=1),
@@ -341,7 +345,17 @@ export function openDatabase(filename: string) {
   const validatePin = (pin:string) => /^\d{6,12}$/.test(pin);
   const pinAlreadyUsed = (pin:string, excludeId?:string) => (db.prepare("SELECT id,pin_hash,pin_salt FROM operators").all() as any[])
     .some(row => row.id!==excludeId && timingSafeEqual(Buffer.from(pinDigest(pin,row.pin_salt),"hex"),Buffer.from(row.pin_hash,"hex")));
-  const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,created_at:row.created_at}) : null;
+  const allowedOperatorPermissions = new Set(["products","stock","suppliers","purchases","finance","reports","fiscal","settings","audit","backup","cloud"]);
+  const normalizeOperatorPermissions = (value:unknown):string[]|null => {
+    if (value === undefined || value === null) return null;
+    if (!Array.isArray(value)) throw new Error("Permissões inválidas.");
+    return [...new Set(value.filter((item):item is string => typeof item === "string" && allowedOperatorPermissions.has(item)))];
+  };
+  const publicOperator = (row:any) => row ? ({
+    id:row.id,name:row.name,role:row.role,active:row.active,created_at:row.created_at,
+    last_login_at:row.last_login_at ?? null,
+    permissions:row.permissions_json ? JSON.parse(row.permissions_json) as string[] : null
+  }) : null;
   const enqueueForCurrentTenant = (entityType:string,entityId:string,payload:unknown,operation:"upsert"|"delete"="upsert") => {
     const context=db.prepare("SELECT company_id,branch_id,terminal_id FROM sync_context WHERE id=1").get() as
       {company_id:string|null;branch_id:string|null;terminal_id:string|null}|undefined;
@@ -376,24 +390,42 @@ export function openDatabase(filename: string) {
         const candidate=Buffer.from(pinDigest(pin,row.pin_salt),"hex");
         const expected=Buffer.from(row.pin_hash,"hex");
         if(candidate.length===expected.length && timingSafeEqual(candidate,expected)) {
-          db.prepare("UPDATE operators SET updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id);
+          db.prepare("UPDATE operators SET last_login_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id);
           db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",row.id,"operator.login",JSON.stringify({role:row.role}));
           return publicOperator(row);
         }
       }
       throw new Error("PIN incorreto ou operador inativo.");
     },
-    listOperators: () => db.prepare("SELECT id,name,role,active,created_at FROM operators ORDER BY role,name").all(),
+    listOperators: () => (db.prepare("SELECT id,name,role,active,created_at,last_login_at,permissions_json FROM operators ORDER BY role,name").all() as any[]).map(publicOperator),
     getOperatorSession: (id:string) => publicOperator(db.prepare("SELECT * FROM operators WHERE id=? AND active=1").get(id)),
-    createOperator: (name:string,pin:string,role:"admin"|"operator") => {
+    createOperator: (name:string,pin:string,role:"admin"|"operator",permissions?:string[]) => {
       if (!name?.trim() || !validatePin(pin) || !["admin","operator"].includes(role)) throw new Error("Informe nome, PIN de 6 a 12 dígitos e perfil válido.");
       if(pinAlreadyUsed(pin)) throw new Error("Este PIN já está em uso. Escolha outro.");
+      const normalizedPermissions=role==="admin"?null:normalizeOperatorPermissions(permissions);
       const salt=randomBytes(16).toString("hex"), id=randomUUID();
-      db.prepare("INSERT INTO operators (id,name,pin_hash,pin_salt,role) VALUES (?,?,?,?,?)").run(id,name.trim(),pinDigest(pin,salt),salt,role);
+      db.prepare("INSERT INTO operators (id,name,pin_hash,pin_salt,role,permissions_json) VALUES (?,?,?,?,?,?)")
+        .run(id,name.trim(),pinDigest(pin,salt),salt,role,normalizedPermissions===null?null:JSON.stringify(normalizedPermissions));
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.created",JSON.stringify({name:name.trim(),role}));
       return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
     },
+    updateOperator: (id:string,input:{name:string;role:"admin"|"operator";permissions?:string[]}) => {
+      if (!id || !input.name?.trim() || !["admin","operator"].includes(input.role)) throw new Error("Informe nome e perfil válidos.");
+      const existing=db.prepare("SELECT id,role FROM operators WHERE id=?").get(id) as {id:string;role:string}|undefined;
+      if(!existing) throw new Error("Usuário não encontrado.");
+      if(existing.role==="admin" && input.role==="operator" &&
+        (db.prepare("SELECT COUNT(*) AS n FROM operators WHERE role='admin' AND active=1").get() as {n:number}).n<=1) {
+        throw new Error("Não é possível rebaixar o último administrador ativo.");
+      }
+      const permissions=input.role==="admin"?null:normalizeOperatorPermissions(input.permissions);
+      db.prepare("UPDATE operators SET name=?,role=?,permissions_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+        .run(input.name.trim(),input.role,permissions===null?null:JSON.stringify(permissions),id);
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+        .run(randomUUID(),"operator",id,"operator.updated",JSON.stringify({name:input.name.trim(),role:input.role,permissions}));
+      return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
+    },
     setOperatorActive: (id:string,active:boolean) => {
+      if(typeof active!=="boolean") throw new Error("Status inválido.");
       const operator=db.prepare("SELECT id,role FROM operators WHERE id=?").get(id) as any;
       if(!operator) throw new Error("Operador não encontrado.");
       if(operator.role==="admin" && active===false && (db.prepare("SELECT COUNT(*) AS n FROM operators WHERE role='admin' AND active=1").get() as {n:number}).n<=1) throw new Error("Não é possível inativar o último administrador ativo.");
