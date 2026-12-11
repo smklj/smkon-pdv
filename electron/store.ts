@@ -1233,7 +1233,7 @@ export function openDatabase(filename: string) {
              !["upsert","delete"].includes(event.operation) || !event.server_received_at || !event.client_created_at) {
             throw new Error("O servidor retornou um evento incompleto ou fora do escopo.");
           }
-          const result=insert.run({...event,payload_json:JSON.stringify(event.payload??{})});
+          const result=insert.run({id:event.id,company_id:event.company_id,branch_id:event.branch_id,terminal_id:event.terminal_id,entity_type:event.entity_type,entity_id:event.entity_id,operation:event.operation,payload_json:JSON.stringify(event.payload??{}),client_event_id:event.client_event_id,client_created_at:event.client_created_at,server_received_at:event.server_received_at});
           inserted+=result.changes;
         }
         if(nextCursor) updateCursor.run(companyId,branchId,nextCursor.server_received_at,nextCursor.id);
