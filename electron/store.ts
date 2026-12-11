@@ -226,6 +226,30 @@ export function openDatabase(filename: string) {
     );
     CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending
       ON sync_outbox(synced_at,next_attempt_at,created_at);
+    CREATE TABLE IF NOT EXISTS sync_inbox (
+      server_event_id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      terminal_id TEXT,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      operation TEXT NOT NULL CHECK(operation IN ('upsert','delete')),
+      payload_json TEXT NOT NULL,
+      client_event_id TEXT NOT NULL,
+      client_created_at TEXT NOT NULL,
+      server_received_at TEXT NOT NULL,
+      received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_inbox_tenant_received
+      ON sync_inbox(company_id,branch_id,server_received_at,server_event_id);
+    CREATE TABLE IF NOT EXISTS sync_pull_cursors (
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      last_server_received_at TEXT NOT NULL,
+      last_server_event_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(company_id,branch_id)
+    );
   `);
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
@@ -1170,6 +1194,69 @@ export function openDatabase(filename: string) {
         next_attempt_at=datetime('now', '+' || MIN(3600, 15 * (1 << MIN(attempts,8))) || ' seconds'),
         last_error=? WHERE id=? AND synced_at IS NULL`).run(String(errorMessage||"Falha de sincronização").slice(0,1000),id);
       return {success:true};
+    },
+    getSyncPullCursor: (companyId:string,branchId:string) => {
+      if(!companyId || !branchId) return null;
+      return db.prepare(`SELECT last_server_received_at,last_server_event_id
+        FROM sync_pull_cursors WHERE company_id=? AND branch_id=?`).get(companyId,branchId) || null;
+    },
+    persistRemoteSyncPage: (companyId:string,branchId:string,events:Array<{
+      id:string;company_id:string;branch_id:string;terminal_id:string|null;entity_type:string;entity_id:string;
+      operation:"upsert"|"delete";payload:unknown;client_event_id:string;client_created_at:string;server_received_at:string;
+    }>,nextCursor:{server_received_at:string;id:string}|null) => {
+      if(!companyId || !branchId || !Array.isArray(events)) throw new Error("Página remota de sincronização inválida.");
+      const context=db.prepare("SELECT company_id,branch_id FROM sync_context WHERE id=1").get() as
+        {company_id:string|null;branch_id:string|null}|undefined;
+      if(context?.company_id!==companyId || context?.branch_id!==branchId) {
+        throw new Error("O vínculo da empresa ou filial mudou durante a sincronização.");
+      }
+      const insert=db.prepare(`INSERT OR IGNORE INTO sync_inbox
+        (server_event_id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,payload_json,
+         client_event_id,client_created_at,server_received_at)
+        VALUES (@id,@company_id,@branch_id,@terminal_id,@entity_type,@entity_id,@operation,@payload_json,
+         @client_event_id,@client_created_at,@server_received_at)`);
+      const updateCursor=db.prepare(`INSERT INTO sync_pull_cursors
+        (company_id,branch_id,last_server_received_at,last_server_event_id,updated_at)
+        VALUES (?,?,?,?,CURRENT_TIMESTAMP)
+        ON CONFLICT(company_id,branch_id) DO UPDATE SET
+          last_server_received_at=excluded.last_server_received_at,
+          last_server_event_id=excluded.last_server_event_id,
+          updated_at=CURRENT_TIMESTAMP
+        WHERE excluded.last_server_received_at>sync_pull_cursors.last_server_received_at
+          OR (excluded.last_server_received_at=sync_pull_cursors.last_server_received_at
+              AND excluded.last_server_event_id>sync_pull_cursors.last_server_event_id)`);
+      const tx=db.transaction(()=>{
+        let inserted=0;
+        for(const event of events) {
+          if(!event?.id || event.company_id!==companyId || event.branch_id!==branchId ||
+             !event.entity_type || !event.entity_id || !event.client_event_id ||
+             !["upsert","delete"].includes(event.operation) || !event.server_received_at || !event.client_created_at) {
+            throw new Error("O servidor retornou um evento incompleto ou fora do escopo.");
+          }
+          const result=insert.run({...event,payload_json:JSON.stringify(event.payload??{})});
+          inserted+=result.changes;
+        }
+        if(nextCursor) updateCursor.run(companyId,branchId,nextCursor.server_received_at,nextCursor.id);
+        return inserted;
+      });
+      return {inserted:tx()};
+    },
+    listRemoteSyncInbox: (limit=100) => {
+      const context=db.prepare("SELECT company_id,branch_id FROM sync_context WHERE id=1").get() as
+        {company_id:string|null;branch_id:string|null}|undefined;
+      if(!context?.company_id || !context.branch_id) return [];
+      return db.prepare(`SELECT server_event_id,entity_type,entity_id,operation,payload_json,
+        client_event_id,client_created_at,server_received_at,received_at
+        FROM sync_inbox WHERE company_id=? AND branch_id=?
+        ORDER BY server_received_at DESC,server_event_id DESC LIMIT ?`)
+        .all(context.company_id,context.branch_id,Math.max(1,Math.min(500,Math.trunc(limit)||100)));
+    },
+    getSyncInboxStats: () => {
+      const context=db.prepare("SELECT company_id,branch_id FROM sync_context WHERE id=1").get() as
+        {company_id:string|null;branch_id:string|null}|undefined;
+      if(!context?.company_id || !context.branch_id) return {received:0};
+      return db.prepare("SELECT COUNT(*) AS received FROM sync_inbox WHERE company_id=? AND branch_id=?")
+        .get(context.company_id,context.branch_id);
     },
     getSyncOutboxStats: () => db.prepare(`SELECT
       SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END) AS pending,
