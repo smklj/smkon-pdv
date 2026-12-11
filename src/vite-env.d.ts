@@ -20,9 +20,9 @@ declare global {
   interface Window {
     smkon: {
       authStatus: () => Promise<{setupRequired:boolean}>;
-      authCurrent: () => Promise<{id:string;name:string;role:"admin"|"operator"}|null>;
-      setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
-      login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
+      authCurrent: () => Promise<{id:string;name:string;role:"admin"|"operator";permissions?:string[]|null}|null>;
+      setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator";permissions?:string[]|null}>;
+      login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator";permissions?:string[]|null}>;
       logout: () => Promise<{success:boolean}>;
       cloudAuthStatus: () => Promise<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>;
       cloudSignIn: (email:string,password:string) => Promise<{id:string;email:string|null}>;
