@@ -36,18 +36,21 @@ A aplicação efetiva e o estado atual dessas estruturas precisam ser confirmado
 - O preload expõe operações tipadas por IPC; o renderer não recebe refresh token.
 - SQLite possui estruturas aditivas `sync_context` e `sync_outbox`, primitivas de fila e retry.
 - Há dispatcher periódico e envio autenticado para `sync_events`; o envio atual percorre os eventos individualmente, não deve ser descrito como batch transacional.
+- A deduplicação usa `upsert` com conflito explicitamente limitado a `(company_id, client_event_id)`, conforme a constraint composta da migration. Outras violações de unicidade permanecem como falha e não confirmam o evento local.
+- A validação de cada evento verifica campos obrigatórios, operação e timestamp antes do envio.
 - Eventos de venda, compra, estoque, caixa e pagamento de parcela já existem; agora produtos, clientes, fornecedores e documentos fiscais também enfileiram snapshots dentro da transação SQLite.
 - A sincronização de despesas avulsas não está implementada porque o banco atual não possui entidade/tabela independente de despesas; a visão financeira atual deriva pagamentos de parcelas de compras.
 - Teste automatizado aprovado no CI Windows: produtores de produto/cliente/fornecedor e rollback de SKU duplicado sem evento órfão.
 - Não há sincronização bidirecional completa nem política de conflito por entidade validada.
 - A autenticação SaaS é separada do PIN local do PDV.
-- O módulo de autenticação foi ajustado para permitir nova tentativa de restauração de sessão depois de uma falha transitória/offline. A validação automatizada ainda precisa ser executada no CI.
+- O módulo de autenticação foi ajustado para permitir nova tentativa de restauração de sessão depois de uma falha transitória/offline.
+- O workflow Windows executa em pushes da branch e em pull requests para `main`, incluindo mudanças em código, migrations e testes.
 
 ## Bloqueios antes de produção
-1. Atualizar e commitar `package-lock.json` junto com `package.json`; atualmente a dependência Supabase está no manifesto, mas não no lockfile.
+1. Manter `package-lock.json` sincronizado com `package.json`; a dependência Supabase já consta no lockfile e a CI executa `npm ci`.
 2. Reativar o projeto Supabase de forma autorizada e verificar migrations, RLS, grants e exposição da Data API.
 3. Validar login, registro, recuperação de senha, bootstrap de empresa/filial/terminal e revogação.
-4. Completar produtores da outbox dentro das transações locais e testar rollback.
+4. Completar a cobertura de produtores da outbox dentro das transações locais e ampliar testes de rollback para todos os agregados.
 5. Versionar payloads, implementar cursor de download e reconciliação, e definir conflitos por entidade.
 6. Testar duplicidade, falha de rede, retomada offline, concorrência e isolamento multi-tenant.
 7. Implementar validação server-side de licença e cobrança antes de comercializar planos SaaS.
