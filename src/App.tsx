@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
 import SaaSOnboardingPanel from "./components/SaaSOnboardingPanel";
+import SyncInboxPanel from "./components/SyncInboxPanel";
 import type {
   AuditLogEntry, CashSession, Customer, FiscalDocument, FiscalSettings, HeldSale,
   PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
@@ -1261,6 +1262,7 @@ export default function App() {
               </div>
             </div>
             <div className="saas-notice"><CheckCircle2 size={18}/><div><b>Arquitetura local-first</b><p>Vendas, estoque e operação continuam no SQLite deste computador. A conexão em nuvem é complementar; esta tela não altera nem migra automaticamente os dados históricos locais.</p></div></div>
+            <SyncInboxPanel />
           </section>
         )}
 
