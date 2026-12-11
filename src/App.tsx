@@ -31,6 +31,16 @@ function BrandLogo({ className = "" }: BrandProps) {
   return <img className={className} src="./branding/logo_principal.webp" alt="SMKON — Plataforma de Operação Digital" />;
 }
 
+const operatorPermissionOptions = [
+  { key: "products", label: "Produtos", description: "Cadastrar, editar e inativar produtos." },
+  { key: "stock", label: "Estoque", description: "Consultar análises e realizar ajustes de estoque." },
+  { key: "suppliers", label: "Fornecedores", description: "Cadastrar e editar fornecedores." },
+  { key: "purchases", label: "Compras", description: "Registrar recebimentos e consultar compras." },
+  { key: "finance", label: "Financeiro", description: "Consultar contas a pagar e registrar pagamentos." },
+  { key: "reports", label: "Relatórios", description: "Consultar relatórios gerenciais." },
+  { key: "fiscal", label: "Fiscal avançado", description: "Alterar configurações fiscais e cancelar documentos." }
+] as const;
+
 type CartItem = { product: Product; quantity: number; discountAmount: number };
 
 function BarcodeGraphic({ value }: { value: string }) {
@@ -89,9 +99,10 @@ export default function App() {
   const [setupPinConfirm, setSetupPinConfirm] = useState("");
   const [authError, setAuthError] = useState("");
 
-  const [operators, setOperators] = useState<Array<{ id: string; name: string; role: "admin" | "operator"; active: number; created_at: string }>>([]);
+  const [operators, setOperators] = useState<Array<{ id: string; name: string; role: "admin" | "operator"; active: number; created_at: string; last_login_at:string|null; permissions:string[]|null }>>([]);
   const [showOperatorForm, setShowOperatorForm] = useState(false);
-  const [operatorForm, setOperatorForm] = useState({ name: "", pin: "", role: "operator" as "admin" | "operator" });
+  const [editingOperatorId, setEditingOperatorId] = useState<string|null>(null);
+  const [operatorForm, setOperatorForm] = useState({ name: "", pin: "", role: "operator" as "admin" | "operator", permissions: [] as string[] });
   const [pinResetTarget, setPinResetTarget] = useState<{ id: string; name: string } | null>(null);
   const [newOperatorPin, setNewOperatorPin] = useState("");
 
@@ -501,17 +512,44 @@ export default function App() {
   }
 
   function addOperator() {
-    setOperatorForm({ name: "", pin: "", role: "operator" });
+    setEditingOperatorId(null);
+    setOperatorForm({ name: "", pin: "", role: "operator", permissions: [] });
     setShowOperatorForm(true);
+  }
+
+  function editOperator(operator: typeof operators[number]) {
+    setEditingOperatorId(operator.id);
+    setOperatorForm({ name: operator.name, pin: "", role: operator.role, permissions: operator.permissions || [] });
+    setShowOperatorForm(true);
+  }
+
+  function toggleOperatorPermission(permission: string) {
+    setOperatorForm(current => ({
+      ...current,
+      permissions: current.permissions.includes(permission)
+        ? current.permissions.filter(item => item !== permission)
+        : [...current.permissions, permission]
+    }));
   }
 
   async function saveOperator(e: FormEvent) {
     e.preventDefault();
     try {
-      await window.smkon.createOperator(operatorForm.name, operatorForm.pin, operatorForm.role);
-      setShowOperatorForm(false); setOperatorForm({ name: "", pin: "", role: "operator" });
-      setOperators(await window.smkon.listOperators()); setNotice("Usuário criado. Entregue o PIN diretamente ao operador.");
-    } catch (error) { setNotice(error instanceof Error ? error.message : "Não foi possível criar o usuário."); }
+      if (editingOperatorId) {
+        await window.smkon.updateOperator(editingOperatorId, {
+          name: operatorForm.name, role: operatorForm.role,
+          permissions: operatorForm.role === "operator" ? operatorForm.permissions : []
+        });
+        setNotice("Perfil e permissões atualizados. As novas regras serão aplicadas às próximas operações.");
+      } else {
+        await window.smkon.createOperator(operatorForm.name, operatorForm.pin, operatorForm.role,
+          operatorForm.role === "operator" ? operatorForm.permissions : []);
+        setNotice("Usuário criado. Entregue o PIN diretamente ao operador.");
+      }
+      setShowOperatorForm(false); setEditingOperatorId(null);
+      setOperatorForm({ name: "", pin: "", role: "operator", permissions: [] });
+      setOperators(await window.smkon.listOperators());
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Não foi possível salvar o usuário."); }
   }
 
   async function toggleOperator(operator: { id: string; name: string; active: number }) {
@@ -1055,7 +1093,16 @@ export default function App() {
     );
   }
 
-  const visibleNav = nav.filter((item) => authUser.role === "admin" || ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Notas Fiscais", "Financeiro"].includes(item.name));
+  const operatorNavPermission:Record<string,string> = {
+    "Produtos":"products", "Estoque":"stock", "Fornecedores":"suppliers",
+    "Compras":"purchases", "Relatórios":"reports", "Notas Fiscais":"fiscal"
+  };
+  const visibleNav = nav.filter((item) => {
+    if (authUser.role === "admin") return true;
+    const base = ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Notas Fiscais", "Financeiro"];
+    const extra = operatorNavPermission[item.name];
+    return base.includes(item.name) || (!!extra && !!authUser.permissions?.includes(extra));
+  });
   const filteredSales = sales.filter((s) => {
     if (salesStatusFilter !== "all" && s.status !== salesStatusFilter) return false;
     const term = salesSearch.trim().toLowerCase();
@@ -1839,21 +1886,22 @@ export default function App() {
             </div>
             <div className="panel table-wrap">
               <table>
-                <thead><tr><th>USUÁRIO</th><th>PERFIL</th><th>STATUS</th><th>AÇÕES</th></tr></thead>
+                <thead><tr><th>USUÁRIO</th><th>PERFIL</th><th>STATUS</th><th>ÚLTIMO ACESSO</th><th>AÇÕES</th></tr></thead>
                 <tbody>
                   {operators.map((operator) => (
                     <tr key={operator.id}>
                       <td className="strong">{operator.name}</td>
                       <td>{operator.role === "admin" ? "Administrador" : "Operador de caixa"}</td>
                       <td><span className={`pill ${operator.active === 1 ? "pill-ok" : "pill-warn"}`}>{operator.active === 1 ? "Ativo" : "Inativo"}</span></td>
-                      <td className="actions-cell"><button className="table-action print-action" onClick={() => resetOperatorPin(operator)}>Redefinir PIN</button><button className="table-action" onClick={() => toggleOperator(operator)}>{operator.active === 1 ? "Inativar" : "Reativar"}</button></td>
+                      <td>{operator.last_login_at ? dateTime(operator.last_login_at) : "Nunca acessou"}</td>
+                      <td className="actions-cell"><button className="table-action print-action" onClick={() => editOperator(operator)}>Editar</button><button className="table-action print-action" onClick={() => resetOperatorPin(operator)}>Redefinir PIN</button><button className="table-action" onClick={() => toggleOperator(operator)}>{operator.active === 1 ? "Inativar" : "Reativar"}</button></td>
                     </tr>
                   ))}
                 </tbody>
               </table>
               {!operators.length && <Empty text="Nenhum usuário cadastrado." />}
             </div>
-            <div className="panel permission-note"><b>Permissões por perfil</b><p><strong>Administrador:</strong> acesso total, cadastro, estoque, relatórios, auditoria, usuários, backup e restauração.</p><p><strong>Operador:</strong> frente de caixa, clientes, vendas, impressão de comprovantes e operações de abertura/fechamento de caixa.</p></div>
+            <div className="panel permission-note"><b>Controle de acesso</b><p><strong>Administrador:</strong> acesso total ao sistema e à gestão de usuários.</p><p><strong>Operador:</strong> mantém as permissões padrão de caixa. O administrador pode liberar módulos adicionais individualmente; as verificações são feitas no processo principal, não apenas na interface.</p></div>
           </section>
         )}
 
@@ -2208,11 +2256,12 @@ export default function App() {
       {showOperatorForm && (
         <div className="modal-backdrop">
           <form className="modal small-modal" onSubmit={saveOperator}>
-            <div className="modal-head"><div><h2>Novo usuário</h2><p>Crie um acesso individual para este terminal.</p></div><button type="button" className="icon-btn" onClick={() => setShowOperatorForm(false)}><X /></button></div>
+            <div className="modal-head"><div><h2>{editingOperatorId ? "Editar usuário" : "Novo usuário"}</h2><p>{editingOperatorId ? "Atualize o perfil e os acessos deste usuário." : "Crie um acesso individual para este terminal."}</p></div><button type="button" className="icon-btn" onClick={() => { setShowOperatorForm(false); setEditingOperatorId(null); }}><X /></button></div>
             <label>Nome<input required autoFocus value={operatorForm.name} onChange={(e) => setOperatorForm({ ...operatorForm, name: e.target.value })} /></label>
-            <label>PIN numérico (6 a 12 dígitos)<input required type="password" inputMode="numeric" minLength={6} maxLength={12} value={operatorForm.pin} onChange={(e) => setOperatorForm({ ...operatorForm, pin: e.target.value.replace(/\D/g, "") })} /></label>
+            {!editingOperatorId && <label>PIN numérico (6 a 12 dígitos)<input required type="password" inputMode="numeric" minLength={6} maxLength={12} value={operatorForm.pin} onChange={(e) => setOperatorForm({ ...operatorForm, pin: e.target.value.replace(/\D/g, "") })} /></label>}
             <label>Perfil<select value={operatorForm.role} onChange={(e) => setOperatorForm({ ...operatorForm, role: e.target.value as "admin" | "operator" })}><option value="operator">Operador de caixa</option><option value="admin">Administrador</option></select></label>
-            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowOperatorForm(false)}>Cancelar</button><button className="primary">Criar usuário</button></div>
+            {operatorForm.role === "operator" && <div className="permission-editor"><b>Permissões adicionais</b><p>O operador mantém o acesso padrão ao caixa. Marque os módulos que ele também poderá administrar.</p>{operatorPermissionOptions.map(option => <label className="permission-option" key={option.key}><input type="checkbox" checked={operatorForm.permissions.includes(option.key)} onChange={() => toggleOperatorPermission(option.key)} /><span><strong>{option.label}</strong><small>{option.description}</small></span></label>)}</div>}
+            <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setShowOperatorForm(false); setEditingOperatorId(null); }}>Cancelar</button><button className="primary">{editingOperatorId ? "Salvar alterações" : "Criar usuário"}</button></div>
           </form>
         </div>
       )}
