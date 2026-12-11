@@ -95,7 +95,9 @@ declare global {
       getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
       setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
       getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
-      runCloudSyncNow: () => Promise<{accepted:number;failed:number;skipped?:string}>;
+      runCloudSyncNow: () => Promise<{accepted:number;failed:number;downloaded:number;hasMore?:boolean;skipped?:string}>;
+      listRemoteSyncInbox: () => Promise<Array<{server_event_id:string;entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;client_event_id:string;client_created_at:string;server_received_at:string;received_at:string}>>;
+      getSyncInboxStats: () => Promise<{received:number}>;
       getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
       setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
       getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
