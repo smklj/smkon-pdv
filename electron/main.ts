@@ -69,7 +69,7 @@ function writePrinterSettings(input:Partial<PrinterSettings>):PrinterSettings {
   return next;
 }
 
-type OperatorSession = { id:string; name:string; role:"admin"|"operator" };
+type OperatorSession = { id:string; name:string; role:"admin"|"operator"; permissions?:string[]|null };
 const sessions = new Map<number,OperatorSession>();
 const loginAttempts = new Map<number,{count:number;blockedUntil:number}>();
 const operatorPermissions:Record<string,Array<"admin"|"operator">> = {
@@ -91,6 +91,19 @@ const operatorPermissions:Record<string,Array<"admin"|"operator">> = {
   "audit:list":["admin"],
   "database:restore":["admin"], "database:backup":["admin"],
 };
+const extraPermissionByChannel:Record<string,string> = {
+  "products:list-all":"products", "products:set-active":"products", "products:save":"products",
+  "suppliers:save":"suppliers",
+  "stock:adjust":"stock", "stock:insights":"stock",
+  "purchases:list":"purchases", "purchases:create":"purchases", "purchases:items":"purchases",
+  "payables:list":"finance", "payables:payments":"finance", "payables:pay":"finance", "finance:overview":"finance",
+  "reports:management":"reports",
+  "fiscal:settings:save":"fiscal", "fiscal:select-certificate":"fiscal", "fiscal:test-certificate":"fiscal", "fiscal:cancel":"fiscal",
+  "printer:settings:save":"settings", "printer:list":"settings", "store:settings:save":"settings", "payments:integrations:save":"settings",
+  "audit:list":"audit", "database:restore":"backup", "database:backup":"backup",
+  "sync:context:get":"cloud", "sync:context:set":"cloud", "sync:outbox:stats":"cloud", "sync:run-now":"cloud",
+  "sync:inbox:list":"cloud", "sync:inbox:stats":"cloud"
+};
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
   if(event.senderFrame !== event.sender.mainFrame) throw new Error("Origem IPC não autorizada.");
 }
@@ -103,7 +116,11 @@ function protectedHandle(channel:string, listener:(event:Electron.IpcMainInvokeE
     if(!current){sessions.delete(event.sender.id);throw new Error("Operador inativo. Entre novamente com outro usuário.");}
     sessions.set(event.sender.id,current);
     const allowed=operatorPermissions[channel]||["admin"];
-    if(!allowed.includes(current.role)) throw new Error("Seu perfil não tem permissão para esta operação.");
+    const extraPermission=extraPermissionByChannel[channel];
+    const hasExtraPermission=current.role==="operator" && !!extraPermission && Array.isArray(current.permissions) && current.permissions.includes(extraPermission);
+    if(current.role!=="admin" && !allowed.includes(current.role) && !hasExtraPermission) {
+      throw new Error("Seu perfil não tem permissão para esta operação.");
+    }
     return listener(event,...args);
   });
 }
@@ -223,6 +240,7 @@ function registerHandlers() {
   ipcMain.handle("auth:logout", (event) => { assertMainFrame(event); sessions.delete(event.sender.id); return {success:true}; });
   protectedHandle("operators:list",()=>db.listOperators());
   protectedHandle("operators:create",(_event,name:string,pin:string,role:"admin"|"operator")=>db.createOperator(name,pin,role));
+  protectedHandle("operators:update",(_event,id:string,input)=>db.updateOperator(id,input));
   protectedHandle("operators:set-active",(event,id:string,active:boolean)=>{
     const result=db.setOperatorActive(id,active);
     if(!active) for(const [webId,session] of sessions) if(session.id===id) sessions.delete(webId);
