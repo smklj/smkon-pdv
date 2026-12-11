@@ -29,8 +29,9 @@ declare global {
       cloudSignUp: (email:string,password:string) => Promise<{id:string;email:string|null;confirmationRequired:boolean}>;
       cloudBootstrapCompany: (input:{legalName:string;tradeName:string;branchName:string;branchCode:string;terminalName:string}) => Promise<{company_id:string;branch_id:string;terminal_id:string;installation_id:string}>;
       cloudSignOut: () => Promise<{success:boolean}>;
-      listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string}>>;
-      createOperator: (name:string,pin:string,role:"admin"|"operator") => Promise<unknown>;
+      listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string;last_login_at:string|null;permissions:string[]|null}>>;
+      createOperator: (name:string,pin:string,role:"admin"|"operator",permissions?:string[]) => Promise<unknown>;
+      updateOperator: (id:string,input:{name:string;role:"admin"|"operator";permissions?:string[]}) => Promise<{id:string;name:string;role:"admin"|"operator";active:number;permissions:string[]|null}>;
       setOperatorActive: (id:string,active:boolean) => Promise<{success:boolean;active:boolean}>;
       changeOperatorPin: (id:string,pin:string) => Promise<{success:boolean}>;
       listProducts: () => Promise<Product[]>;
