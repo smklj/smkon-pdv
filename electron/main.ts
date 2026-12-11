@@ -239,9 +239,9 @@ function registerHandlers() {
   });
   ipcMain.handle("auth:logout", (event) => { assertMainFrame(event); sessions.delete(event.sender.id); return {success:true}; });
   protectedHandle("operators:list",()=>db.listOperators());
-  protectedHandle("operators:create",(_event,name:string,pin:string,role:"admin"|"operator")=>db.createOperator(name,pin,role));
+  protectedHandle("operators:create",(event,name:string,pin:string,role:"admin"|"operator",permissions?:string[])=>db.createOperator(name,pin,role,permissions,sessions.get(event.sender.id)!));
   protectedHandle("operators:update",(event,id:string,input)=>{
-    const updated=db.updateOperator(id,input);
+    const updated=db.updateOperator(id,input,sessions.get(event.sender.id)!);
     for(const [webId,session] of sessions) {
       if(session.id!==id) continue;
       if(webId===event.sender.id) {
@@ -255,12 +255,12 @@ function registerHandlers() {
     return updated;
   });
   protectedHandle("operators:set-active",(event,id:string,active:boolean)=>{
-    const result=db.setOperatorActive(id,active);
+    const result=db.setOperatorActive(id,active,sessions.get(event.sender.id)!);
     if(!active) for(const [webId,session] of sessions) if(session.id===id) sessions.delete(webId);
     return result;
   });
   protectedHandle("operators:change-pin",(event,id:string,pin:string)=>{
-    const result=db.changeOperatorPin(id,pin);
+    const result=db.changeOperatorPin(id,pin,sessions.get(event.sender.id)!);
     for(const [webId,session] of sessions) if(session.id===id && webId!==event.sender.id) sessions.delete(webId);
     return result;
   });
