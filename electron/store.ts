@@ -548,7 +548,7 @@ export function openDatabase(filename: string) {
             color=@color,ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock WHERE id=@id`).run(values);
         } else {
           db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,ncm,cfop,csosn,unit,origin,price,cost,stock)
-            VALUES (@id,@name,@sku,@barcode,@category,@size,@color,ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`.replace("ncm,@cfop","@ncm,@cfop")).run(values);
+            VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
         }
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
           .run(randomUUID(),"product",id,existing?"product.updated":"product.created",JSON.stringify({sku:values.sku,name:values.name}));
