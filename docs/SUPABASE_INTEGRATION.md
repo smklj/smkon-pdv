@@ -1,57 +1,54 @@
-# Supabase integration — SMKON PDV
+# Integração Supabase — SMKON PDV
 
-## Project
-- Supabase project: `smkon-pdv-prod`
+## Projeto
+- Nome: `smkon-pdv-prod`
 - Ref: `xupnslgygooozxfslaau`
-- Region: `sa-east-1` (São Paulo)
+- Região: `sa-east-1` (São Paulo)
 - PostgreSQL: 17
+- Estado observado na auditoria de 11/12/2026: `INACTIVE` (pausado). Enquanto permanecer inativo, não é possível confirmar por consulta ao banco o estado atual das tabelas, políticas ou migrations. Os itens abaixo descrevem o desenho e os arquivos versionados no repositório, não uma verificação em tempo real.
 
-## Architecture boundaries
-- SQLite remains the operational source of truth for POS transactions, inventory, cash sessions, fiscal documents and detailed sale history.
-- Supabase stores SaaS identity and tenancy: companies, memberships, branches, terminal registrations, licenses, subscriptions, audit metadata and idempotent sync events.
-- Offline-first workflow: local transaction -> durable SQLite outbox -> authenticated batch upload -> server acknowledgement -> mark event synced.
-- Never require cloud connectivity to complete a local sale.
-- Do not upload certificate files, fiscal private keys, payment provider secrets, or full local database backups.
+## Limites da arquitetura
+- SQLite continua sendo a fonte operacional das vendas, estoque, caixa, documentos fiscais e histórico detalhado.
+- Supabase é a camada SaaS: identidade, empresas, membros, filiais, terminais, licenças, assinaturas, auditoria e recepção de eventos de sincronização.
+- Uma venda local nunca deve depender da internet.
+- Fluxo pretendido: transação SQLite -> outbox durável -> envio autenticado -> confirmação idempotente -> marcação local como sincronizada.
+- Não enviar certificados, chaves privadas fiscais, segredos de meios de pagamento ou backups integrais do banco local.
 
-## Schema (migration 20261204170000)
-- `companies`: tenant boundary.
-- `company_memberships`: user-to-company relationship and RBAC role.
-- `branches`: company branches with composite company/id uniqueness.
-- `terminals`: branch-bound installation identity and revocation state.
-- `licenses`, `company_subscriptions`: billing/entitlements; intentionally service-role-only.
-- `sync_events`: append-only idempotent event intake keyed by (company_id, client_event_id).
-- `company_audit_logs`: SaaS-level audit trail.
-- `private.has_company_role`: RLS helper.
-- `create_company_with_owner`: authenticated bootstrap RPC; creates company, owner membership and initial branch atomically.
+## Schema versionado
+A migration `20261204170000` define:
+- `companies`, `company_memberships`, `branches` e `terminals` para tenancy e vínculo de instalações.
+- `licenses` e `company_subscriptions` para direitos de uso e cobrança, com acesso privilegiado server-side.
+- `sync_events` para recepção append-only de eventos idempotentes por empresa.
+- `company_audit_logs` para auditoria SaaS.
+- Funções auxiliares no schema privado e RPC autenticada de bootstrap.
 
-## Security
-- RLS enabled on every public table in this migration.
-- Billing tables have no authenticated policies and no authenticated grants.
-- Company membership checks use `auth.uid()`; user-editable user metadata is not used for authorization.
-- Privileged implementation functions live in the non-exposed `private` schema; public RPC is SECURITY INVOKER.
-- Do not put Supabase secret/service-role keys in Electron renderer, preload, packaged app, or Vite environment variables.
-- Electron client must use only a publishable key and user session. All license writes and payment webhooks belong in Edge Functions/server-side code.
-- New Supabase projects created after the Data API exposure change may require explicit Data API schema exposure. Verify the project's Data API settings before enabling client requests; RLS remains mandatory.
+A aplicação efetiva e o estado atual dessas estruturas precisam ser confirmados após o projeto voltar a `ACTIVE_HEALTHY`. Não restaurar o projeto automaticamente sem autorização do responsável.
 
-## Current implementation status
-- Cloud schema and RLS foundation applied and checked in Supabase.
-- Electron main-process Supabase Auth IPC scaffold added in `electron/cloud-auth.ts`; session tokens are persisted only through Electron `safeStorage`.
-- Preload exposes typed cloud-auth methods; renderer never receives the publishable key or refresh token.
-- SQLite now has additive `sync_context` and `sync_outbox` tables plus protected IPC for tenant context and outbox statistics.
-- The outbox primitives are not yet connected atomically to sales, purchases, inventory, cash, payable, or fiscal write transactions.
-- No batch dispatcher, server acknowledgement loop, conflict resolver, or end-to-end offline recovery test is complete.
-- Existing local records remain unassigned; no company, branch, or terminal has been bound to the real store.
-- The repository's existing local PIN authentication remains separate from Supabase cloud identity.
-- Do not claim cloud sync is live until the event producers, authenticated dispatcher, conflict rules, and end-to-end tests are implemented.
-- The new Electron auth module requires `@supabase/supabase-js`; the dependency was installed in the user's local working copy, but the updated package manifest/lockfile still needs to be committed together before a clean clone/build can be considered reproducible.
-- Do not create a tenant for a real store until the owner account is authenticated and the legal/trade name and branch details are confirmed.
+## Segurança
+- A autorização entre empresas deve depender de `auth.uid()`, membership e RLS; nunca de metadados editáveis pelo usuário.
+- Chaves secret/service-role não podem estar no Electron, preload, renderer ou variáveis Vite.
+- O aplicativo desktop usa apenas publishable key e sessão do usuário.
+- Licenças, cobrança e webhooks privilegiados devem permanecer em funções server-side.
+- Não vincular registros locais antigos a uma empresa sem confirmação explícita do proprietário.
 
-## Next integration increments
-1. Add Supabase JS SDK as a pinned dependency and update lockfile using npm.
-2. Add encrypted session persistence using Electron `safeStorage`, with renderer access only through validated IPC.
-3. Add additive SQLite migrations for `company_id`, `branch_id`, `terminal_id`, `installation_id`, and an outbox table. Back up before migration; preserve existing records as unassigned until an explicit tenant binding.
-4. Implement idempotent event enqueue in the same SQLite transaction as local writes.
-5. Upload batches with user JWT and publishable key; enforce RLS and branch/terminal ownership server-side.
-6. Define conflict resolution per entity. Financial/fiscal records should be append-only or compensating events, never last-write-wins.
-7. Add integration tests for tenant isolation, duplicate delivery, retry, offline recovery, terminal revocation and license expiry.
-8. Only then enable production sync for real stores.
+## Implementação no repositório
+- O módulo `electron/cloud-auth.ts` executa autenticação no processo principal e persiste tokens com Electron `safeStorage`.
+- O preload expõe operações tipadas por IPC; o renderer não recebe refresh token.
+- SQLite possui estruturas aditivas `sync_context` e `sync_outbox`, primitivas de fila e retry.
+- Há dispatcher periódico e envio autenticado para `sync_events`; o envio atual percorre os eventos individualmente, não deve ser descrito como batch transacional.
+- A cobertura de produtores é parcial: eventos de algumas operações de venda, compra, estoque, caixa e financeiro são enfileirados; cadastros e documentos fiscais ainda precisam de cobertura e testes de atomicidade.
+- Não há sincronização bidirecional completa nem política de conflito por entidade validada.
+- A autenticação SaaS é separada do PIN local do PDV.
+- O módulo de autenticação foi ajustado para permitir nova tentativa de restauração de sessão depois de uma falha transitória/offline. A validação automatizada ainda precisa ser executada no CI.
+
+## Bloqueios antes de produção
+1. Atualizar e commitar `package-lock.json` junto com `package.json`; atualmente a dependência Supabase está no manifesto, mas não no lockfile.
+2. Reativar o projeto Supabase de forma autorizada e verificar migrations, RLS, grants e exposição da Data API.
+3. Validar login, registro, recuperação de senha, bootstrap de empresa/filial/terminal e revogação.
+4. Completar produtores da outbox dentro das transações locais e testar rollback.
+5. Versionar payloads, implementar cursor de download e reconciliação, e definir conflitos por entidade.
+6. Testar duplicidade, falha de rede, retomada offline, concorrência e isolamento multi-tenant.
+7. Implementar validação server-side de licença e cobrança antes de comercializar planos SaaS.
+
+## Regra operacional
+Cloud sync só pode ser habilitado para lojas reais depois de testes ponta a ponta e vínculo explícito de empresa/filial/terminal. O PDV deve continuar vendendo localmente se o serviço remoto estiver indisponível.
