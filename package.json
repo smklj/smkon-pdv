@@ -2,7 +2,7 @@
   "name": "smkon-pdv",
   "version": "2.8.2",
   "private": true,
-  "description": "SMKON PDV - sistema desktop de ponto de venda para varejo",
+  "description": "SMKON PDV - sistema desktop de ponto de venda offline-first para varejo",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "npm run build:electron && concurrently -k \"vite --host 127.0.0.1\" \"npm:electron:dev\"",
