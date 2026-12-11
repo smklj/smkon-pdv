@@ -41,7 +41,11 @@ A aplicação efetiva e o estado atual dessas estruturas precisam ser confirmado
 - Eventos de venda, compra, estoque, caixa e pagamento de parcela já existem; agora produtos, clientes, fornecedores e documentos fiscais também enfileiram snapshots dentro da transação SQLite.
 - A sincronização de despesas avulsas não está implementada porque o banco atual não possui entidade/tabela independente de despesas; a visão financeira atual deriva pagamentos de parcelas de compras.
 - Teste automatizado aprovado no CI Windows: produtores de produto/cliente/fornecedor e rollback de SKU duplicado sem evento órfão.
-- Não há sincronização bidirecional completa nem política de conflito por entidade validada.
+- Há agora uma etapa inicial de download incremental de `sync_events`, filtrada por empresa/filial e ordenada por `server_received_at,id`; o cursor é persistido por empresa/filial no SQLite.
+- Os eventos recebidos são armazenados em `sync_inbox` com chave primária no ID remoto, evitando duplicação em reprocessamentos. A gravação da página e o avanço do cursor ocorrem na mesma transação local e o vínculo tenant é revalidado antes de persistir.
+- A inbox é somente de recepção/auditoria nesta etapa. Ela não aplica payloads automaticamente em produtos, vendas, estoque, caixa ou documentos fiscais; não existe ainda projeção remota canônica nem regra de conflito por agregado.
+- O preload expõe leitura da inbox e estatísticas para a futura tela de sincronização; a UI de revisão e as ações explícitas de reconciliação ainda precisam ser construídas.
+- A sincronização bidirecional com aplicação de domínio e política de conflito por entidade ainda não está concluída.
 - A autenticação SaaS é separada do PIN local do PDV.
 - O módulo de autenticação foi ajustado para permitir nova tentativa de restauração de sessão depois de uma falha transitória/offline.
 - O workflow Windows executa em pushes da branch e em pull requests para `main`, incluindo mudanças em código, migrations e testes.
@@ -51,8 +55,8 @@ A aplicação efetiva e o estado atual dessas estruturas precisam ser confirmado
 2. Reativar o projeto Supabase de forma autorizada e verificar migrations, RLS, grants e exposição da Data API.
 3. Validar login, registro, recuperação de senha, bootstrap de empresa/filial/terminal e revogação.
 4. Completar a cobertura de produtores da outbox dentro das transações locais e ampliar testes de rollback para todos os agregados.
-5. Versionar payloads, implementar cursor de download e reconciliação, e definir conflitos por entidade.
-6. Testar duplicidade, falha de rede, retomada offline, concorrência e isolamento multi-tenant.
+5. Versionar payloads, construir UI de revisão da inbox, definir reconciliação explícita e política de conflito por entidade antes de aplicar eventos ao domínio local.
+6. Testar paginação em múltiplas páginas, timestamps iguais, duplicidade, falha de rede, retomada offline, concorrência e isolamento multi-tenant.
 7. Implementar validação server-side de licença e cobrança antes de comercializar planos SaaS.
 
 ## Regra operacional
