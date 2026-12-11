@@ -250,9 +250,12 @@ export default function App() {
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
+    const productsAccess = admin || authUser.permissions?.includes("products") === true;
+    const purchasesAccess = admin || authUser.permissions?.includes("purchases") === true;
+    const financeAccess = admin || authUser.permissions?.includes("finance") === true;
     const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, pu, pa] = await Promise.all([
       window.smkon.listProducts(),
-      admin ? window.smkon.listAllProducts() : window.smkon.listProducts(),
+      productsAccess ? window.smkon.listAllProducts() : window.smkon.listProducts(),
       window.smkon.listSales(),
       window.smkon.currentCash(),
       window.smkon.listCustomers(),
@@ -266,8 +269,8 @@ export default function App() {
       window.smkon.getFiscalSettings(),
       window.smkon.listFiscalDocuments(),
       window.smkon.getPaymentIntegrations(),
-      admin ? window.smkon.listPurchases() : Promise.resolve([]),
-      admin ? window.smkon.listPayables() : Promise.resolve([])
+      purchasesAccess ? window.smkon.listPurchases() : Promise.resolve([]),
+      financeAccess ? window.smkon.listPayables() : Promise.resolve([])
     ]);
     setProducts(p); setAllProducts(ap); setSales(s); setCash(c);
     setCustomers(cu); setSuppliers(su); setMovements(mv);
@@ -300,8 +303,8 @@ export default function App() {
   useEffect(() => { if (authUser?.role === "admin") refreshCloudPanel().catch((e) => setCloudError(e instanceof Error ? e.message : "Falha ao consultar a nuvem.")); }, [authUser]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Operadores") window.smkon.listOperators().then(setOperators).catch((e) => setNotice(e.message)); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Financeiro") loadFinancialReport(); }, [authUser, page]);
-  useEffect(() => { if (authUser?.role === "admin" && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
-  useEffect(() => { if (authUser?.role === "admin" && page === "Estoque") loadInventoryInsights(); }, [authUser, page]);
+  useEffect(() => { if (authUser && (authUser.role === "admin" || authUser.permissions?.includes("reports")) && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
+  useEffect(() => { if (authUser && (authUser.role === "admin" || authUser.permissions?.includes("stock")) && page === "Estoque") loadInventoryInsights(); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Configurações") loadPrinterConfiguration(); }, [authUser, page]);
   useEffect(() => { if (!notice) return; const t = setTimeout(() => setNotice(""), 4500); return () => clearTimeout(t); }, [notice]);
 
@@ -1777,7 +1780,7 @@ export default function App() {
               {!cashSessions.length && <Empty text="Nenhuma sessão de caixa registrada." />}
             </div>
 
-            {authUser.role === "admin" && (
+            {(authUser.role === "admin" || authUser.permissions?.includes("finance")) && (
               <div className="panel finance-report movement-panel">
                 <div className="panel-head"><div><h3>Fluxo financeiro consolidado</h3><p>Entradas de vendas e saídas de pagamentos a fornecedores no período selecionado.</p></div><button className="secondary" onClick={loadFinancialReport}>Atualizar relatório</button></div>
                 <div className="report-filters"><label>De <input type="date" value={reportFrom} onChange={(e) => setReportFrom(e.target.value)} /></label><label>Até <input type="date" value={reportTo} onChange={(e) => setReportTo(e.target.value)} /></label></div>
@@ -1801,7 +1804,7 @@ export default function App() {
               </div>
             )}
 
-            {authUser.role === "admin" && (
+            {(authUser.role === "admin" || authUser.permissions?.includes("finance")) && (
               <div className="panel table-wrap movement-panel">
                 <div className="panel-head"><div><h3>Contas a pagar · fornecedores</h3><p>Parcelas geradas no recebimento das compras, com vencimentos e pagamentos independentes.</p></div></div>
                 <div className="stats" style={{ padding: "16px 16px 0" }}>
