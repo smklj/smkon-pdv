@@ -399,17 +399,17 @@ export function openDatabase(filename: string) {
     },
     listOperators: () => (db.prepare("SELECT id,name,role,active,created_at,last_login_at,permissions_json FROM operators ORDER BY role,name").all() as any[]).map(publicOperator),
     getOperatorSession: (id:string) => publicOperator(db.prepare("SELECT * FROM operators WHERE id=? AND active=1").get(id)),
-    createOperator: (name:string,pin:string,role:"admin"|"operator",permissions?:string[]) => {
+    createOperator: (name:string,pin:string,role:"admin"|"operator",permissions?:string[],actor?:OperatorIdentity) => {
       if (!name?.trim() || !validatePin(pin) || !["admin","operator"].includes(role)) throw new Error("Informe nome, PIN de 6 a 12 dígitos e perfil válido.");
       if(pinAlreadyUsed(pin)) throw new Error("Este PIN já está em uso. Escolha outro.");
       const normalizedPermissions=role==="admin"?null:normalizeOperatorPermissions(permissions);
       const salt=randomBytes(16).toString("hex"), id=randomUUID();
       db.prepare("INSERT INTO operators (id,name,pin_hash,pin_salt,role,permissions_json) VALUES (?,?,?,?,?,?)")
         .run(id,name.trim(),pinDigest(pin,salt),salt,role,normalizedPermissions===null?null:JSON.stringify(normalizedPermissions));
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.created",JSON.stringify({name:name.trim(),role}));
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.created",JSON.stringify({name:name.trim(),role,actor:actor?{id:actor.id,name:actor.name}:null}));
       return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
     },
-    updateOperator: (id:string,input:{name:string;role:"admin"|"operator";permissions?:string[]}) => {
+    updateOperator: (id:string,input:{name:string;role:"admin"|"operator";permissions?:string[]},actor?:OperatorIdentity) => {
       if (!id || !input.name?.trim() || !["admin","operator"].includes(input.role)) throw new Error("Informe nome e perfil válidos.");
       const existing=db.prepare("SELECT id,role FROM operators WHERE id=?").get(id) as {id:string;role:string}|undefined;
       if(!existing) throw new Error("Usuário não encontrado.");
@@ -421,10 +421,10 @@ export function openDatabase(filename: string) {
       db.prepare("UPDATE operators SET name=?,role=?,permissions_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
         .run(input.name.trim(),input.role,permissions===null?null:JSON.stringify(permissions),id);
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-        .run(randomUUID(),"operator",id,"operator.updated",JSON.stringify({name:input.name.trim(),role:input.role,permissions}));
+        .run(randomUUID(),"operator",id,"operator.updated",JSON.stringify({name:input.name.trim(),role:input.role,permissions,actor:actor?{id:actor.id,name:actor.name}:null}));
       return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
     },
-    setOperatorActive: (id:string,active:boolean) => {
+    setOperatorActive: (id:string,active:boolean,actor?:OperatorIdentity) => {
       if(typeof active!=="boolean") throw new Error("Status inválido.");
       const operator=db.prepare("SELECT id,role FROM operators WHERE id=?").get(id) as any;
       if(!operator) throw new Error("Operador não encontrado.");
@@ -433,13 +433,13 @@ export function openDatabase(filename: string) {
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,active?"operator.activated":"operator.deactivated","{}");
       return {success:true,active};
     },
-    changeOperatorPin: (id:string,pin:string) => {
+    changeOperatorPin: (id:string,pin:string,actor?:OperatorIdentity) => {
       if(!validatePin(pin)) throw new Error("O PIN deve ter de 6 a 12 dígitos.");
       if(pinAlreadyUsed(pin,id)) throw new Error("Este PIN já está em uso. Escolha outro.");
       const salt=randomBytes(16).toString("hex");
       const result=db.prepare("UPDATE operators SET pin_hash=?,pin_salt=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(pinDigest(pin,salt),salt,id);
       if(!result.changes) throw new Error("Operador não encontrado.");
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.pin_changed","{}");
+      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.pin_changed",JSON.stringify({actor:actor?{id:actor.id,name:actor.name}:null}));
       return {success:true};
     },
     listProducts: () => db.prepare("SELECT * FROM products WHERE active=1 ORDER BY name").all(),
