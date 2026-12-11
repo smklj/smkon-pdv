@@ -212,8 +212,17 @@ export async function uploadCloudEvents(events: PendingCloudEvent[]): Promise<{
   const failed: Array<{ id: string; message: string }> = [];
   for (const event of events.slice(0, 100)) {
     try {
+      if (!event.id || !event.client_event_id || !event.company_id || !event.branch_id ||
+          !event.entity_type || !event.entity_id || !["upsert", "delete"].includes(event.operation)) {
+        throw new Error("Evento de sincronização incompleto ou inválido.");
+      }
       const payload = JSON.parse(event.payload_json || "{}");
-      const { error } = await supabase.from("sync_events").insert({
+      const createdAt = new Date(event.created_at.endsWith("Z") ? event.created_at : event.created_at + "Z");
+      if (!Number.isFinite(createdAt.getTime())) throw new Error("Data de criação do evento inválida.");
+
+      // Idempotency is scoped to the explicit client_event_id conflict target.
+      // Other unique violations must remain failures and must never acknowledge the local event.
+      const { error } = await supabase.from("sync_events").upsert({
         company_id: event.company_id,
         branch_id: event.branch_id,
         terminal_id: event.terminal_id,
@@ -222,10 +231,9 @@ export async function uploadCloudEvents(events: PendingCloudEvent[]): Promise<{
         operation: event.operation,
         payload,
         client_event_id: event.client_event_id,
-        client_created_at: new Date(event.created_at + "Z").toISOString()
-      });
-      // A duplicate client_event_id means this exact event was already accepted by the server.
-      if (error && error.code !== "23505") throw new Error(error.message);
+        client_created_at: createdAt.toISOString()
+      }, { onConflict: "client_event_id", ignoreDuplicates: true });
+      if (error) throw new Error(error.message);
       accepted.push(event.id);
     } catch (error) {
       failed.push({ id: event.id, message: error instanceof Error ? error.message : "Falha desconhecida" });
