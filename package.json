@@ -75,5 +75,11 @@
       "shortcutName": "SMKON PDV",
       "createStartMenuShortcut": true
     }
-  }
+  },
+  "keywords": [
+    "pdv",
+    "varejo",
+    "electron",
+    "offline-first"
+  ]
 }
