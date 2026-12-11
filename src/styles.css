@@ -442,3 +442,14 @@ tbody tr:hover{background:#fafbfd}
 .saas-onboarding-complete small{font-size:10px;color:#688273;overflow-wrap:anywhere}
 .saas-inline-success{padding:10px 12px;background:#effaf4;border:1px solid #d2ebdc;border-radius:8px;color:#236b48;font-size:11px;line-height:1.5}
 @media(max-width:700px){.saas-onboarding-grid{grid-template-columns:1fr}.saas-onboarding-heading{flex-direction:column}.saas-onboarding .primary{width:100%}}
+
+
+/* User and permission management */
+.permission-editor{display:grid;gap:10px;margin:8px 0 14px;padding:14px;border:1px solid #e5e7eb;border-radius:12px;background:#fafbfc;max-height:320px;overflow:auto}
+.permission-editor>p{margin:0 0 4px;color:#667085;font-size:12px;line-height:1.45}
+.permission-option{display:flex!important;align-items:flex-start;gap:10px;padding:10px;border:1px solid #e8eaed;border-radius:9px;background:#fff;cursor:pointer}
+.permission-option input{width:16px;height:16px;margin:2px 0 0;accent-color:#171717;flex:0 0 auto}
+.permission-option span{display:grid;gap:3px}
+.permission-option strong{font-size:13px;color:#20242b}
+.permission-option small{font-size:11px;color:#737b87;line-height:1.35}
+.permission-note p{line-height:1.5}
