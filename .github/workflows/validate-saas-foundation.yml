@@ -20,13 +20,22 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.event.pull_request.head.ref || github.ref_name }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
+      - name: Select target branch
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            "TARGET_BRANCH=${{ github.event.pull_request.head.ref }}" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            "TARGET_BRANCH=$env:GITHUB_REF_NAME" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
 
       - name: Regenerate lockfile from package manifest
         run: npm install --package-lock-only --ignore-scripts
@@ -40,7 +49,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add package-lock.json
             git commit -m "chore(deps): sync npm lockfile"
-            git push origin "HEAD:$env:GITHUB_REF_NAME"
+            git push origin "HEAD:$env:TARGET_BRANCH"
           }
 
       - name: Install from the committed lockfile
