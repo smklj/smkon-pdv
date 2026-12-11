@@ -78,6 +78,8 @@ contextBridge.exposeInMainWorld("smkon", {
   setSyncContext: (context: {companyId:string;branchId:string;terminalId:string;installationId:string}) => ipcRenderer.invoke("sync:context:set",context),
   getSyncOutboxStats: () => ipcRenderer.invoke("sync:outbox:stats"),
   runCloudSyncNow: () => ipcRenderer.invoke("sync:run-now"),
+  listRemoteSyncInbox: () => ipcRenderer.invoke("sync:inbox:list"),
+  getSyncInboxStats: () => ipcRenderer.invoke("sync:inbox:stats"),
   backupDatabase: () => ipcRenderer.invoke("database:backup"),
   restoreDatabase: () => ipcRenderer.invoke("database:restore")
 });
