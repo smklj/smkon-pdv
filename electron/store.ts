@@ -396,33 +396,45 @@ export function openDatabase(filename: string) {
     saveCustomer: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}, operator?:OperatorIdentity) => {
       if (!person.name?.trim()) throw new Error("Informe o nome do cliente.");
       const id = person.id?.trim() || randomUUID();
-      const existing = person.id ? db.prepare("SELECT id FROM customers WHERE id=?").get(id) : undefined;
-      if (existing) {
-        db.prepare("UPDATE customers SET name=?,document=?,phone=?,email=? WHERE id=?")
-          .run(person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, id);
-      } else {
-        db.prepare("INSERT INTO customers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
-          .run(id, person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null);
-      }
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-        .run(randomUUID(),"customer",id,existing?"customer.updated":"customer.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
-      return db.prepare("SELECT * FROM customers WHERE id=?").get(id);
+      const tx = db.transaction(() => {
+        const existing = person.id ? db.prepare("SELECT id FROM customers WHERE id=?").get(id) : undefined;
+        const values = { name:person.name.trim(), document:person.document?.trim() || null,
+          phone:person.phone?.trim() || null, email:person.email?.trim() || null };
+        if (existing) {
+          db.prepare("UPDATE customers SET name=?,document=?,phone=?,email=? WHERE id=?")
+            .run(values.name,values.document,values.phone,values.email,id);
+        } else {
+          db.prepare("INSERT INTO customers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
+            .run(id,values.name,values.document,values.phone,values.email);
+        }
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),"customer",id,existing?"customer.updated":"customer.created",JSON.stringify({name:values.name,operator:operator?.name}));
+        enqueueForCurrentTenant("customer",id,{id,...values});
+        return db.prepare("SELECT * FROM customers WHERE id=?").get(id);
+      });
+      return tx();
     },
     listSuppliers: () => db.prepare("SELECT * FROM suppliers ORDER BY name").all(),
     saveSupplier: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}, operator?:OperatorIdentity) => {
       if (!person.name?.trim()) throw new Error("Informe o nome do fornecedor.");
       const id = person.id?.trim() || randomUUID();
-      const existing = person.id ? db.prepare("SELECT id FROM suppliers WHERE id=?").get(id) : undefined;
-      if (existing) {
-        db.prepare("UPDATE suppliers SET name=?,document=?,phone=?,email=? WHERE id=?")
-          .run(person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, id);
-      } else {
-        db.prepare("INSERT INTO suppliers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
-          .run(id, person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null);
-      }
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-        .run(randomUUID(),"supplier",id,existing?"supplier.updated":"supplier.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
-      return db.prepare("SELECT * FROM suppliers WHERE id=?").get(id);
+      const tx = db.transaction(() => {
+        const existing = person.id ? db.prepare("SELECT id FROM suppliers WHERE id=?").get(id) : undefined;
+        const values = { name:person.name.trim(), document:person.document?.trim() || null,
+          phone:person.phone?.trim() || null, email:person.email?.trim() || null };
+        if (existing) {
+          db.prepare("UPDATE suppliers SET name=?,document=?,phone=?,email=? WHERE id=?")
+            .run(values.name,values.document,values.phone,values.email,id);
+        } else {
+          db.prepare("INSERT INTO suppliers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
+            .run(id,values.name,values.document,values.phone,values.email);
+        }
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),"supplier",id,existing?"supplier.updated":"supplier.created",JSON.stringify({name:values.name,operator:operator?.name}));
+        enqueueForCurrentTenant("supplier",id,{id,...values});
+        return db.prepare("SELECT * FROM suppliers WHERE id=?").get(id);
+      });
+      return tx();
     },
     listPurchases: () => db.prepare(`SELECT id,number,supplier_id,supplier_name,total,status,operator_name,created_at
       FROM purchases ORDER BY number DESC LIMIT 300`).all(),
@@ -521,33 +533,42 @@ export function openDatabase(filename: string) {
         throw new Error("Informe nome, SKU, preço, custo e estoque válidos.");
       }
       const id = p.id || randomUUID();
-      const existing = db.prepare("SELECT id,stock FROM products WHERE id=?").get(id) as {id:string;stock:number}|undefined;
-      const values = { id, name:p.name.trim(), sku:p.sku.trim(), barcode:p.barcode?.trim() || null,
-        category:p.category?.trim() || "Geral", size:p.size?.trim() || null, color:p.color?.trim() || null,
-        ncm:(p.ncm || "61091000").replace(/\D/g,"").padStart(8,"0").slice(0,8),
-        cfop:(p.cfop || "5102").replace(/\D/g,"").padStart(4,"0").slice(0,4),
-        csosn:(p.csosn || "102").replace(/\D/g,"").slice(0,3) || "102",
-        unit:(p.unit || "UN").trim().toUpperCase().slice(0,6) || "UN",
-        origin:(p.origin || "0").replace(/\D/g,"").slice(0,1) || "0",
-        price:p.price, cost:p.cost ?? 0, stock:existing ? existing.stock : (p.stock ?? 0) };
-      if (existing) {
-        db.prepare(`UPDATE products SET name=@name,sku=@sku,barcode=@barcode,category=@category,size=@size,
-          color=@color,ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock WHERE id=@id`).run(values);
-      } else {
-        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,ncm,cfop,csosn,unit,origin,price,cost,stock)
-          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
-      }
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-        .run(randomUUID(),"product",id,existing?"product.updated":"product.created",JSON.stringify({sku:values.sku,name:values.name}));
-      return db.prepare("SELECT * FROM products WHERE id=?").get(id);
+      const tx = db.transaction(() => {
+        const existing = db.prepare("SELECT id,stock FROM products WHERE id=?").get(id) as {id:string;stock:number}|undefined;
+        const values = { id, name:p.name.trim(), sku:p.sku.trim(), barcode:p.barcode?.trim() || null,
+          category:p.category?.trim() || "Geral", size:p.size?.trim() || null, color:p.color?.trim() || null,
+          ncm:(p.ncm || "61091000").replace(/\D/g,"").padStart(8,"0").slice(0,8),
+          cfop:(p.cfop || "5102").replace(/\D/g,"").padStart(4,"0").slice(0,4),
+          csosn:(p.csosn || "102").replace(/\D/g,"").slice(0,3) || "102",
+          unit:(p.unit || "UN").trim().toUpperCase().slice(0,6) || "UN",
+          origin:(p.origin || "0").replace(/\D/g,"").slice(0,1) || "0",
+          price:p.price, cost:p.cost ?? 0, stock:existing ? existing.stock : (p.stock ?? 0) };
+        if (existing) {
+          db.prepare(`UPDATE products SET name=@name,sku=@sku,barcode=@barcode,category=@category,size=@size,
+            color=@color,ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock WHERE id=@id`).run(values);
+        } else {
+          db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,ncm,cfop,csosn,unit,origin,price,cost,stock)
+            VALUES (@id,@name,@sku,@barcode,@category,@size,@color,ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`.replace("ncm,@cfop","@ncm,@cfop")).run(values);
+        }
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),"product",id,existing?"product.updated":"product.created",JSON.stringify({sku:values.sku,name:values.name}));
+        const product = db.prepare("SELECT * FROM products WHERE id=?").get(id);
+        enqueueForCurrentTenant("product",id,product);
+        return product;
+      });
+      return tx();
     },
     setProductActive: (id:string, active:boolean) => {
-      const product = db.prepare("SELECT * FROM products WHERE id=?").get(id) as any;
-      if (!product) throw new Error("Produto não encontrado.");
-      db.prepare("UPDATE products SET active=? WHERE id=?").run(active?1:0,id);
-      db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-        .run(randomUUID(),"product",id,active?"product.activated":"product.deactivated",JSON.stringify({sku:product.sku,name:product.name}));
-      return {success:true,active};
+      const tx=db.transaction(() => {
+        const product = db.prepare("SELECT * FROM products WHERE id=?").get(id) as any;
+        if (!product) throw new Error("Produto não encontrado.");
+        db.prepare("UPDATE products SET active=? WHERE id=?").run(active?1:0,id);
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),"product",id,active?"product.activated":"product.deactivated",JSON.stringify({sku:product.sku,name:product.name}));
+        enqueueForCurrentTenant("product",id,{...product,active:active?1:0});
+        return {success:true,active};
+      });
+      return tx();
     },
     listSales: () => db.prepare("SELECT * FROM sales ORDER BY datetime(created_at) DESC LIMIT 200").all(),
     paymentTotals: () => db.prepare(`SELECT sp.method, SUM(sp.amount) AS total FROM sale_payments sp
