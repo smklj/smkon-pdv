@@ -84,3 +84,13 @@ Se o typecheck/build passarem, executar o PDV em modo de desenvolvimento e valid
 ## Critério de conclusão
 
 As quatro etapas só podem ser marcadas como concluídas depois de: lockfile reproduzível, autenticação e bootstrap testados, eventos comerciais gravados atomicamente na outbox, sincronização bidirecional testada, licenciamento validado no servidor, isolamento entre tenants comprovado e instalador testado. Nenhuma migração ou sincronização automática deve atribuir dados antigos a uma empresa sem vínculo explícito.
+
+
+## Sincronização de retorno — 11/12/2026
+- Implementada busca incremental de eventos remotos por empresa/filial, ordenada por `server_received_at,id`, com cursor persistido no SQLite.
+- Eventos recebidos são gravados em `sync_inbox` com ID remoto único; página e cursor são persistidos atomicamente.
+- A gravação revalida o tenant atual para impedir que uma troca de vínculo durante a requisição grave eventos no contexto errado.
+- Expostos no processo principal/preload os métodos de leitura da inbox e suas estatísticas.
+- A inbox não aplica eventos automaticamente nas tabelas de domínio. Reconciliação visual e política de conflito por agregado continuam pendentes porque a tabela remota atual é um log de eventos aceitos, não uma projeção canônica do estado de produtos, vendas, estoque, caixa ou documentos fiscais.
+- Teste automatizado cobre deduplicação, persistência do cursor, leitura da inbox e rejeição de página fora do tenant.
+- CI Windows está executando para validar typecheck, build e testes; não declarar aprovado até o resultado final.
