@@ -241,3 +241,51 @@ export async function uploadCloudEvents(events: PendingCloudEvent[]): Promise<{
   }
   return { accepted, failed };
 }
+
+export type RemoteCloudEvent = {
+  id:string;
+  company_id:string;
+  branch_id:string;
+  terminal_id:string|null;
+  entity_type:string;
+  entity_id:string;
+  operation:"upsert"|"delete";
+  payload:unknown;
+  client_event_id:string;
+  client_created_at:string;
+  server_received_at:string;
+};
+
+export async function downloadCloudEvents(
+  companyId:string,
+  branchId:string,
+  cursor:{server_received_at:string;id:string}|null,
+  requestedLimit=200
+):Promise<{events:RemoteCloudEvent[];nextCursor:{server_received_at:string;id:string}|null;hasMore:boolean}> {
+  await restoreSession();
+  const {data:userData,error:userError}=await supabase.auth.getUser();
+  if(userError || !userData.user) throw new Error("Autenticação SaaS necessária para receber atualizações.");
+  if(!companyId || !branchId) throw new Error("Empresa e filial são obrigatórias para baixar eventos.");
+  const limit=Math.max(1,Math.min(200,Math.trunc(requestedLimit)||200));
+  let request:any=supabase.from("sync_events")
+    .select("id,company_id,branch_id,terminal_id,entity_type,entity_id,operation,payload,client_event_id,client_created_at,server_received_at")
+    .eq("company_id",companyId)
+    .eq("branch_id",branchId)
+    .order("server_received_at",{ascending:true})
+    .order("id",{ascending:true})
+    .limit(limit);
+  if(cursor) {
+    const timestamp=cursor.server_received_at;
+    if(!Number.isFinite(new Date(timestamp).getTime()) || !cursor.id) throw new Error("Cursor remoto inválido.");
+    request=request.or(`server_received_at.gt.${timestamp},and(server_received_at.eq.${timestamp},id.gt.${cursor.id})`);
+  }
+  const {data,error}=await request;
+  if(error) throw new Error(error.message);
+  const events=(data||[]) as RemoteCloudEvent[];
+  const last=events[events.length-1];
+  return {
+    events,
+    nextCursor:last?{server_received_at:last.server_received_at,id:last.id}:cursor,
+    hasMore:events.length===limit
+  };
+}
