@@ -12,7 +12,8 @@
     "start": "electron .",
     "dist:win": "npm run build && electron-builder --win nsis",
     "typecheck": "tsc -b --pretty",
-    "icons:generate": "python scripts/generate_icon.py"
+    "icons:generate": "python scripts/generate_icon.py",
+    "test": "npm run build:electron && node --test"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.87.1",
