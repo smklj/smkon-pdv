@@ -16,7 +16,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   }
 });
 
-let restoreAttempted = false;
+// Keep only an in-flight restore; failed/offline attempts must remain retryable.
 let restorePromise: Promise<void> | null = null;
 
 function sessionFilePath(): string {
@@ -42,9 +42,9 @@ function persistSession(session: Session | null): void {
 }
 
 async function restoreSession(): Promise<void> {
-  if (restoreAttempted) return restorePromise || Promise.resolve();
-  restoreAttempted = true;
-  restorePromise = (async () => {
+  if (restorePromise) return restorePromise;
+
+  const attempt = (async () => {
     const filename = sessionFilePath();
     if (!fs.existsSync(filename)) return;
     if (!safeStorage.isEncryptionAvailable()) {
@@ -64,10 +64,16 @@ async function restoreSession(): Promise<void> {
       if (error || !data.session) throw error || new Error("Sessão expirada.");
       persistSession(data.session);
     } catch {
-      // Preserve the encrypted refresh token when startup is offline; a later auth call can retry.
+      // Preserve encrypted credentials on transient failures; a later auth call retries.
     }
   })();
-  return restorePromise;
+
+  restorePromise = attempt;
+  try {
+    await attempt;
+  } finally {
+    if (restorePromise === attempt) restorePromise = null;
+  }
 }
 
 supabase.auth.onAuthStateChange((_event, session) => {
@@ -126,7 +132,7 @@ export function registerCloudAuthHandlers(): void {
 
   ipcMain.handle("cloud-auth:sign-up", async (event, email: string, password: string) => {
     assertTrustedFrame(event);
-    if (typeof email !== "string" || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) ||
+    if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
         typeof password !== "string" || password.length < 10 || password.length > 128) {
       throw new Error("Informe um e-mail válido e uma senha de 10 a 128 caracteres.");
     }
