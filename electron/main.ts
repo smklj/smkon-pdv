@@ -240,7 +240,20 @@ function registerHandlers() {
   ipcMain.handle("auth:logout", (event) => { assertMainFrame(event); sessions.delete(event.sender.id); return {success:true}; });
   protectedHandle("operators:list",()=>db.listOperators());
   protectedHandle("operators:create",(_event,name:string,pin:string,role:"admin"|"operator")=>db.createOperator(name,pin,role));
-  protectedHandle("operators:update",(_event,id:string,input)=>db.updateOperator(id,input));
+  protectedHandle("operators:update",(event,id:string,input)=>{
+    const updated=db.updateOperator(id,input);
+    for(const [webId,session] of sessions) {
+      if(session.id!==id) continue;
+      if(webId===event.sender.id) {
+        const refreshed=db.getOperatorSession(id) as OperatorSession|null;
+        if(refreshed) sessions.set(webId,refreshed);
+        else sessions.delete(webId);
+      } else {
+        sessions.delete(webId);
+      }
+    }
+    return updated;
+  });
   protectedHandle("operators:set-active",(event,id:string,active:boolean)=>{
     const result=db.setOperatorActive(id,active);
     if(!active) for(const [webId,session] of sessions) if(session.id===id) sessions.delete(webId);
