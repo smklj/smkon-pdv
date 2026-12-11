@@ -84,7 +84,7 @@ export default function App() {
   const [page, setPage] = useState("Visão geral");
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator" } | null>(null);
+  const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator"; permissions?:string[]|null } | null>(null);
   const [authPin, setAuthPin] = useState("");
   const [cloudStatus, setCloudStatus] = useState<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>({configured:false,authenticated:false,user:null});
   const [cloudEmail, setCloudEmail] = useState("");
