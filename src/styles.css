@@ -515,3 +515,15 @@ tbody tr:hover{background:#fafbfd}
 .sync-reconcile-unsupported,.sync-reconcile-pending{background:#f2edff;color:#6841a5}
 .sync-reconcile-note{margin:7px 0;padding:8px 10px;border-left:3px solid #d79a3d;background:#fff8ed;border-radius:5px;color:#75501d;font-size:12px}
 .sync-event-details pre{max-height:240px;overflow:auto}
+
+
+/* Secure multi-terminal invitations */
+.saas-invitation-panel{border-top:1px solid #edf0f3;padding-top:16px}
+.saas-invite-full{grid-column:1/-1}
+.saas-onboarding-grid select{height:41px;min-width:0;border:1px solid var(--line);border-radius:8px;padding:0 11px;background:#fbfcfd;color:var(--ink);outline:none}
+.saas-invite-result{display:grid;gap:8px;margin-top:12px;padding:13px;border:1px solid #d7e3ef;border-radius:9px;background:#f7fafd}
+.saas-invite-result b{font-size:12px;color:#203c5d}
+.saas-invite-result p{margin:0;color:#64748b;font-size:10px;line-height:1.55}
+.saas-invite-result input{width:100%;min-height:42px;padding:9px 11px;border:1px solid #cbd7e3;border-radius:7px;background:#fff;color:#172b42;font:600 11px ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+.saas-invite-result small{color:#64748b;font-size:9px}
+@media(max-width:700px){.saas-invite-full{grid-column:auto}}
