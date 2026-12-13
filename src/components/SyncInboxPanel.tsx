@@ -140,7 +140,7 @@ export default function SyncInboxPanel() {
                       <details className="sync-event-details">
                         <summary><FileSearch size={13} /> Conferir payload completo</summary>
                         <pre>{event.payload_json}</pre>
-                        {analysis && <><strong>Comparação local x nuvem</strong><pre>{JSON.stringify({local: analysis.local_snapshot_json ? JSON.parse(analysis.local_snapshot_json) : null, remote: JSON.parse(analysis.remote_snapshot_json)}, null, 2)}</pre><small>Comparado em {formatDate(analysis.compared_at)}</small></>}
+                        {analysis && <><strong>Comparação local x nuvem</strong><pre>{JSON.stringify({local: analysis.local_snapshot_json ? JSON.parse(analysis.local_snapshot_json) : null, remote: JSON.parse(analysis.remote_snapshot_json)}, null, 2)}</pre><small>Comparado em {formatDate(analysis.compared_at)} · {analysis.history_count} versões relevantes registradas</small></>}
                         <small>Evento remoto: {event.server_event_id} · Evento de origem: {event.client_event_id}</small>
                       </details>
                     </div>
