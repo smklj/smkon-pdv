@@ -102,7 +102,7 @@ const extraPermissionByChannel:Record<string,string> = {
   "printer:settings:save":"settings", "printer:list":"settings", "store:settings:save":"settings", "payments:integrations:save":"settings",
   "audit:list":"audit", "database:restore":"backup", "database:backup":"backup",
   "sync:context:get":"cloud", "sync:context:set":"cloud", "sync:outbox:stats":"cloud", "sync:run-now":"cloud",
-  "sync:inbox:list":"cloud", "sync:inbox:stats":"cloud"
+  "sync:inbox:list":"cloud", "sync:inbox:stats":"cloud", "sync:inbox:reconcile":"cloud"
 };
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
   if(event.senderFrame !== event.sender.mainFrame) throw new Error("Origem IPC não autorizada.");
@@ -199,6 +199,7 @@ app.whenReady().then(() => {
   ipcMain.handle("sync:run-now", async (event) => { assertMainFrame(event); return runCloudSyncOnce(); });
   ipcMain.handle("sync:inbox:list", (event) => { assertMainFrame(event); return db.listRemoteSyncInbox(100); });
   ipcMain.handle("sync:inbox:stats", (event) => { assertMainFrame(event); return db.getSyncInboxStats(); });
+  ipcMain.handle("sync:inbox:reconcile", (event) => { assertMainFrame(event); return db.reconcileRemoteSyncInbox(200); });
   setInterval(() => { void runCloudSyncOnce(); }, 30_000);
   createWindow();
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
