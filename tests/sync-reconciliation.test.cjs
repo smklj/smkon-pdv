@@ -230,11 +230,10 @@ test("two independent terminals reconcile and explicitly accept a catalog update
   terminalB.setSyncContext({ companyId: "company-a", branchId: "branch-a", terminalId: "terminal-b", installationId: "install-b" });
 
   const initial = { id: "shared-product", name: "Produto inicial", sku: "MULTI-001", price: 10, cost: 5, stock: 8 };
-  terminalA.saveProduct(initial);
+  const baseA = terminalA.saveProduct(initial);
   terminalB.saveProduct(initial);
 
-  const updatedByA = { ...initial, name: "Produto atualizado no terminal A", price: 13, stock: 7 };
-  terminalA.saveProduct(updatedByA);
+  const updatedByA = terminalA.saveProduct({ ...baseA, name: "Produto atualizado no terminal A", price: 13 });
 
   // Simulate the server delivering terminal A's complete event snapshot to terminal B.
   persist(terminalB, [remoteEvent({
