@@ -100,6 +100,7 @@ declare global {
       listRemoteSyncInbox: () => Promise<Array<{server_event_id:string;entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;client_event_id:string;client_created_at:string;server_received_at:string;received_at:string}>>;
       getSyncInboxStats: () => Promise<{received:number}>;
       reconcileRemoteSyncInbox: () => Promise<{compared:number;results:Array<{server_event_id:string;entity_type:string;entity_id:string;outcome:"aligned"|"remote_only"|"divergent"|"delete_review"|"absent"|"unsupported";compared_at:string;history_count:number;local_snapshot_json:string|null;remote_snapshot_json:string}>}>;
+      decideRemoteSyncConflict: (input:{serverEventId:string;decision:"keep_local"|"accept_remote"|"manual_merge";manualSnapshot?:Record<string,unknown>}) => Promise<{success:boolean;decision:string;appliedSnapshot:Record<string,unknown>|null}>;
       getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
       setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
       getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
