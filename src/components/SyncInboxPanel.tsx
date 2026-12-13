@@ -38,7 +38,8 @@ function describePayload(raw: string) {
 }
 
 export default function SyncInboxPanel() {
-  const [events, setEvents] = useState<RemoteEvent[]>([]);\n  const [analyses, setAnalyses] = useState<Reconciliation[]>([]);
+  const [events, setEvents] = useState<RemoteEvent[]>([]);
+  const [analyses, setAnalyses] = useState<Reconciliation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState<EventFilter>("all");
@@ -48,7 +49,12 @@ export default function SyncInboxPanel() {
     setLoading(true);
     setError("");
     try {
-      const [received, comparison] = await Promise.all([\n        window.smkon.listRemoteSyncInbox(),\n        window.smkon.reconcileRemoteSyncInbox()\n      ]);\n      setEvents(received);\n      setAnalyses(comparison.results);
+      const [received, comparison] = await Promise.all([
+        window.smkon.listRemoteSyncInbox(),
+        window.smkon.reconcileRemoteSyncInbox()
+      ]);
+      setEvents(received);
+      setAnalyses(comparison.results);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Não foi possível consultar os eventos recebidos.");
     } finally {
@@ -67,7 +73,9 @@ export default function SyncInboxPanel() {
     return acc;
   }, { total: 0, catalog: 0, sensitive: 0, unknown: 0 }), [events]);
 
-  const analysisByEvent = useMemo(() => new Map(analyses.map((item) => [item.server_event_id, item])), [analyses]);\n\n  const filtered = useMemo(() => events.filter((event) => {
+  const analysisByEvent = useMemo(() => new Map(analyses.map((item) => [item.server_event_id, item])), [analyses]);
+
+  const filtered = useMemo(() => events.filter((event) => {
     const policy = eventPolicy(event.entity_type);
     const matchesFilter = filter === "all" || (filter === "catalog" && policy.tone === "catalog")
       || (filter === "sensitive" && policy.tone === "sensitive") || (filter === "unknown" && policy.tone === "unknown");
@@ -118,15 +126,20 @@ export default function SyncInboxPanel() {
                       <div className="sync-inbox-item-title">
                         <strong>{event.entity_type}</strong>
                         <span className={event.operation === "delete" ? "sync-operation-delete" : "sync-operation-upsert"}>{event.operation === "delete" ? "Exclusão" : "Atualização"}</span>
-                        <span className={`sync-policy sync-policy-${policy.tone}`}>{policy.label}</span>\n                        <span className={`sync-reconcile-status sync-reconcile-${outcome}`}>{reconciliationLabel(outcome)}</span>
+                        <span className={`sync-policy sync-policy-${policy.tone}`}>{policy.label}</span>
+                        <span className={`sync-reconcile-status sync-reconcile-${outcome}`}>{reconciliationLabel(outcome)}</span>
                       </div>
                       <p>{describePayload(event.payload_json)}</p>
                       <small>{formatDate(event.server_received_at)} · Registro {event.entity_id.slice(0, 12)}</small>
-                      <p className="sync-policy-detail">{policy.detail}</p>\n                      {analysis?.outcome === "divergent" && <p className="sync-reconcile-note">O registro local e o snapshot recebido possuem valores diferentes. Isso indica divergência, mas não confirma quando ou em qual terminal ela ocorreu.</p>}\n                      {analysis?.outcome === "remote_only" && <p className="sync-reconcile-note">Não existe cadastro local com este ID. O evento remoto não foi aplicado.</p>}\n                      {analysis?.outcome === "delete_review" && <p className="sync-reconcile-note">Existe um registro local correspondente. A exclusão remota permanece bloqueada para revisão.</p>}
+                      <p className="sync-policy-detail">{policy.detail}</p>
+                      {analysis?.outcome === "divergent" && <p className="sync-reconcile-note">O registro local e o snapshot recebido possuem valores diferentes. Isso indica divergência, mas não confirma quando ou em qual terminal ela ocorreu.</p>}
+                      {analysis?.outcome === "remote_only" && <p className="sync-reconcile-note">Não existe cadastro local com este ID. O evento remoto não foi aplicado.</p>}
+                      {analysis?.outcome === "delete_review" && <p className="sync-reconcile-note">Existe um registro local correspondente. A exclusão remota permanece bloqueada para revisão.</p>}
                       <details className="sync-event-details">
                         <summary><FileSearch size={13} /> Conferir payload completo</summary>
                         <pre>{event.payload_json}</pre>
-                        {analysis && <><strong>Comparação local x nuvem</strong><pre>{JSON.stringify({local: analysis.local_snapshot_json ? JSON.parse(analysis.local_snapshot_json) : null, remote: JSON.parse(analysis.remote_snapshot_json)}, null, 2)}</pre><small>Comparado em {formatDate(analysis.compared_at)}</small></>}\n                        <small>Evento remoto: {event.server_event_id} · Evento de origem: {event.client_event_id}</small>
+                        {analysis && <><strong>Comparação local x nuvem</strong><pre>{JSON.stringify({local: analysis.local_snapshot_json ? JSON.parse(analysis.local_snapshot_json) : null, remote: JSON.parse(analysis.remote_snapshot_json)}, null, 2)}</pre><small>Comparado em {formatDate(analysis.compared_at)}</small></>}
+                        <small>Evento remoto: {event.server_event_id} · Evento de origem: {event.client_event_id}</small>
                       </details>
                     </div>
                   </article>
