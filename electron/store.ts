@@ -1357,11 +1357,15 @@ export function openDatabase(filename: string) {
             if(event.operation==="delete") outcome=local?"delete_review":"absent";
             else if(!local) outcome="remote_only";
             else {
-              const fields=Object.keys(remote).filter((key)=>key!=="id");
-              if(fields.length===0) outcome="unsupported";
+              const localFields=Object.keys(local).filter((key)=>key!=="id").sort();
+              const remoteFields=Object.keys(remote).filter((key)=>key!=="id").sort();
+              const completeSnapshot=remote.id===event.entity_id
+                && localFields.length===remoteFields.length
+                && localFields.every((key,index)=>key===remoteFields[index]);
+              if(!completeSnapshot) outcome="unsupported";
               else {
-                const matches=fields.every((key)=>Object.prototype.hasOwnProperty.call(local!,key)
-                  && JSON.stringify(local![key]??null)===JSON.stringify(remote[key]??null));
+                const matches=localFields.every((key)=>
+                  JSON.stringify(local![key]??null)===JSON.stringify(remote[key]??null));
                 outcome=matches?"aligned":"divergent";
               }
             }
