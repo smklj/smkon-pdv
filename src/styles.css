@@ -481,3 +481,27 @@ tbody tr:hover{background:#fafbfd}
 .sync-spinning{animation:sync-spin 1s linear infinite}
 @keyframes sync-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.sync-spinning{animation:none}}
+
+
+/* Safe remote-event review and reconciliation */
+.sync-inbox-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px}
+.sync-inbox-metrics>div{display:grid;gap:3px;padding:12px;border:1px solid #e9edf2;border-radius:9px;background:#fbfcfd}
+.sync-inbox-metrics strong{font-size:19px;line-height:1.1;color:var(--ink);font-variant-numeric:tabular-nums}
+.sync-inbox-metrics span{font-size:9px;color:var(--muted)}
+.sync-inbox-controls{display:grid;gap:9px}
+.sync-inbox-controls>input{width:100%;min-height:36px;padding:0 11px;border:1px solid #dfe4ea;border-radius:8px;background:#fff;color:var(--ink);font:inherit;font-size:11px;outline:none}
+.sync-inbox-controls>input:focus{border-color:#7c9fbe;box-shadow:0 0 0 3px #eaf1f7}
+.sync-inbox-filters{display:flex;gap:6px;flex-wrap:wrap}
+.sync-inbox-filters button{border:1px solid #e2e7ed;border-radius:20px;background:#fff;color:#697586;padding:6px 10px;font-size:9px;cursor:pointer}
+.sync-inbox-filters button.active{background:#263b50;border-color:#263b50;color:#fff}
+.sync-policy{font-size:9px;font-weight:700;padding:3px 7px;border-radius:20px}
+.sync-policy-catalog{background:#edf4fb;color:#315b82}
+.sync-policy-sensitive{background:#fff2e7;color:#99551c}
+.sync-policy-unknown{background:#f0eff4;color:#625c75}
+.sync-policy-detail{margin:6px 0 0!important;color:#778294!important;font-size:9px!important;line-height:1.5}
+.sync-event-details{margin-top:8px;border-top:1px solid #edf0f3;padding-top:7px}
+.sync-event-details summary{display:flex;align-items:center;gap:6px;color:#526579;font-size:9px;font-weight:700;cursor:pointer;list-style:none}
+.sync-event-details summary::-webkit-details-marker{display:none}
+.sync-event-details pre{max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0;padding:10px;border-radius:7px;background:#f5f7f9;color:#374151;font-size:9px;line-height:1.5}
+.sync-event-details>small{display:block;color:#8b95a3;font-size:8px;overflow-wrap:anywhere}
+@media(max-width:620px){.sync-inbox-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.sync-inbox-filters{overflow-x:auto;flex-wrap:nowrap;padding-bottom:2px}.sync-inbox-filters button{white-space:nowrap}}
