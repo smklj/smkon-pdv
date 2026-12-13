@@ -44,7 +44,7 @@ begin
   end if;
   if p_company_id is null or p_branch_id is null
      or p_token_hash is null or p_token_hash !~ '^[0-9a-f]{64}$'
-     or p_role not in ('manager','cashier','inventory','viewer') then
+     or p_role is null or p_role not in ('manager','cashier','inventory','viewer') then
     raise exception 'invalid_invitation_data' using errcode = '22023';
   end if;
   if not private.has_company_role(p_company_id, array['owner','admin']) then
