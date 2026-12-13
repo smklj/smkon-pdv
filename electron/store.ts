@@ -1407,6 +1407,8 @@ export function openDatabase(filename: string) {
       const compared=tx(events);
       const results=db.prepare(`SELECT server_event_id,entity_type,entity_id,outcome,compared_at,
         local_snapshot_json,remote_snapshot_json,
+        (SELECT decision FROM sync_conflict_decisions d WHERE d.server_event_id=sync_reconciliation.server_event_id
+          AND d.company_id=sync_reconciliation.company_id AND d.branch_id=sync_reconciliation.branch_id) AS decision,
         (SELECT COUNT(*) FROM sync_reconciliation_history h WHERE h.server_event_id=sync_reconciliation.server_event_id
           AND h.company_id=sync_reconciliation.company_id AND h.branch_id=sync_reconciliation.branch_id) AS history_count
         FROM sync_reconciliation
@@ -1466,7 +1468,6 @@ export function openDatabase(filename: string) {
             }
             if(typeof value==="number" && !Number.isFinite(value)) throw new Error("O cadastro contém número inválido.");
           }
-          const values=columns.map(column=>candidate[column.name]);
           if(current) {
             const assignments=columns.filter(column=>column.name!=="id").map(column=>`${column.name}=?`).join(",");
             const updateValues=columns.filter(column=>column.name!=="id").map(column=>candidate[column.name]);
