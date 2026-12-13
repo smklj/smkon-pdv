@@ -156,7 +156,8 @@ export default function SyncInboxPanel() {
                       {analysis?.outcome === "divergent" && <p className="sync-reconcile-note">O registro local e o snapshot recebido possuem valores diferentes. Isso indica divergência, mas não confirma quando ou em qual terminal ela ocorreu.</p>}
                       {analysis?.outcome === "remote_only" && <p className="sync-reconcile-note">Não existe cadastro local com este ID. O evento remoto não foi aplicado.</p>}
                       {analysis?.outcome === "delete_review" && <p className="sync-reconcile-note">Existe um registro local correspondente. A exclusão remota permanece bloqueada para revisão.</p>}
-                      {(analysis?.outcome === "divergent" || analysis?.outcome === "remote_only") && (
+                      {analysis?.decision && <p className="sync-reconcile-note">Decisão registrada: {analysis.decision === "keep_local" ? "manter local" : analysis.decision === "accept_remote" ? "aceitar nuvem" : "mesclagem manual"}.</p>}
+                      {!analysis?.decision && (analysis?.outcome === "divergent" || analysis?.outcome === "remote_only") && (
                         <div className="sync-conflict-actions">
                           <button type="button" className="secondary" disabled={decisionBusy === event.server_event_id} onClick={() => void decide(event.server_event_id, "keep_local")}>Manter local</button>
                           <button type="button" className="primary" disabled={decisionBusy === event.server_event_id} onClick={() => void decide(event.server_event_id, "accept_remote")}>Aceitar nuvem</button>
