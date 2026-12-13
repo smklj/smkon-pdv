@@ -81,6 +81,7 @@ contextBridge.exposeInMainWorld("smkon", {
   runCloudSyncNow: () => ipcRenderer.invoke("sync:run-now"),
   listRemoteSyncInbox: () => ipcRenderer.invoke("sync:inbox:list"),
   getSyncInboxStats: () => ipcRenderer.invoke("sync:inbox:stats"),
+  reconcileRemoteSyncInbox: () => ipcRenderer.invoke("sync:inbox:reconcile"),
   backupDatabase: () => ipcRenderer.invoke("database:backup"),
   restoreDatabase: () => ipcRenderer.invoke("database:restore")
 });
