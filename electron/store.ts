@@ -254,6 +254,19 @@ export function openDatabase(filename: string) {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY(company_id,branch_id)
     );
+    CREATE TABLE IF NOT EXISTS sync_reconciliation (
+      server_event_id TEXT PRIMARY KEY REFERENCES sync_inbox(server_event_id) ON DELETE CASCADE,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK(outcome IN ('aligned','remote_only','divergent','delete_review','absent','unsupported')),
+      local_snapshot_json TEXT,
+      remote_snapshot_json TEXT NOT NULL,
+      compared_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_reconciliation_scope
+      ON sync_reconciliation(company_id,branch_id,outcome,compared_at);
   `);
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
@@ -1289,6 +1302,65 @@ export function openDatabase(filename: string) {
       if(!context?.company_id || !context.branch_id) return {received:0};
       return db.prepare("SELECT COUNT(*) AS received FROM sync_inbox WHERE company_id=? AND branch_id=?")
         .get(context.company_id,context.branch_id);
+    },
+    reconcileRemoteSyncInbox: (limit=200) => {
+      const context=db.prepare("SELECT company_id,branch_id FROM sync_context WHERE id=1").get() as
+        {company_id:string|null;branch_id:string|null}|undefined;
+      if(!context?.company_id || !context.branch_id) return {compared:0,results:[]};
+      const scope={companyId:context.company_id,branchId:context.branch_id};
+      const entityTables:Record<string,string>={product:"products",customer:"customers",supplier:"suppliers"};
+      const events=db.prepare(`SELECT server_event_id,company_id,branch_id,entity_type,entity_id,operation,payload_json
+        FROM sync_inbox WHERE company_id=? AND branch_id=?
+        ORDER BY server_received_at DESC,server_event_id DESC LIMIT ?`)
+        .all(scope.companyId,scope.branchId,Math.max(1,Math.min(500,Math.trunc(limit)||200))) as Array<{
+          server_event_id:string;company_id:string;branch_id:string;entity_type:string;entity_id:string;
+          operation:"upsert"|"delete";payload_json:string;
+        }>;
+      const save=db.prepare(`INSERT INTO sync_reconciliation
+        (server_event_id,company_id,branch_id,entity_type,entity_id,outcome,local_snapshot_json,remote_snapshot_json,compared_at)
+        VALUES (@server_event_id,@company_id,@branch_id,@entity_type,@entity_id,@outcome,@local_snapshot_json,@remote_snapshot_json,CURRENT_TIMESTAMP)
+        ON CONFLICT(server_event_id) DO UPDATE SET outcome=excluded.outcome,
+          local_snapshot_json=excluded.local_snapshot_json,remote_snapshot_json=excluded.remote_snapshot_json,
+          compared_at=CURRENT_TIMESTAMP`);
+      const tx=db.transaction((items:typeof events)=>{
+        let compared=0;
+        for(const event of items) {
+          if(event.company_id!==scope.companyId || event.branch_id!==scope.branchId) continue;
+          const table=entityTables[event.entity_type];
+          let outcome:"aligned"|"remote_only"|"divergent"|"delete_review"|"absent"|"unsupported"="unsupported";
+          let local:Record<string,unknown>|null=null;
+          let remote:Record<string,unknown>={};
+          try {
+            const parsed=JSON.parse(event.payload_json);
+            if(parsed && typeof parsed==="object" && !Array.isArray(parsed)) remote=parsed as Record<string,unknown>;
+          } catch { /* malformed remote payload remains unsupported */ }
+          if(table) {
+            local=(db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(event.entity_id) as Record<string,unknown>|undefined)??null;
+            if(event.operation==="delete") outcome=local?"delete_review":"absent";
+            else if(!local) outcome="remote_only";
+            else {
+              const fields=Object.keys(remote).filter((key)=>key!=="id");
+              if(fields.length===0) outcome="unsupported";
+              else {
+                const matches=fields.every((key)=>Object.prototype.hasOwnProperty.call(local!,key)
+                  && JSON.stringify(local![key]??null)===JSON.stringify(remote[key]??null));
+                outcome=matches?"aligned":"divergent";
+              }
+            }
+          }
+          save.run({server_event_id:event.server_event_id,company_id:scope.companyId,branch_id:scope.branchId,
+            entity_type:event.entity_type,entity_id:event.entity_id,outcome,
+            local_snapshot_json:local?JSON.stringify(local):null,remote_snapshot_json:JSON.stringify(remote)});
+          compared++;
+        }
+        return compared;
+      });
+      const compared=tx(events);
+      const results=db.prepare(`SELECT server_event_id,entity_type,entity_id,outcome,compared_at,
+        local_snapshot_json,remote_snapshot_json FROM sync_reconciliation
+        WHERE company_id=? AND branch_id=? ORDER BY compared_at DESC,server_event_id DESC LIMIT ?`)
+        .all(scope.companyId,scope.branchId,Math.max(1,Math.min(500,Math.trunc(limit)||200)));
+      return {compared,results};
     },
     getSyncOutboxStats: () => db.prepare(`SELECT
       SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END) AS pending,
