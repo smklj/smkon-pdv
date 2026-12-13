@@ -176,3 +176,48 @@ test("reconciliation is scoped to the active company and branch", (t) => {
   assert.equal(result.results[0].server_event_id, "event-tenant-a");
   assert.equal(result.results[0].outcome, "aligned");
 });
+
+
+test("accept_remote applies a catalog snapshot only after explicit decision and records audit", (t) => {
+  const store = createStore(t);
+  const local = store.saveProduct({ id: "product-decision", name: "Local", sku: "REC-DEC", price: 10, cost: 4, stock: 3 });
+  const remote = { ...local, name: "Remote", price: 12 };
+  persist(store, [remoteEvent({ id: "event-decision", entityId: local.id, payload: remote })]);
+  assert.equal(store.reconcileRemoteSyncInbox().results[0].outcome, "divergent");
+
+  const result = store.decideSyncInboxConflict({ serverEventId: "event-decision", decision: "accept_remote" }, { id: "operator-1", name: "Admin", role: "admin" });
+  assert.equal(result.success, true);
+  assert.equal(store.listAllProducts().find((item) => item.id === local.id).name, "Remote");
+  assert.throws(() => store.decideSyncInboxConflict({ serverEventId: "event-decision", decision: "keep_local" }), /já possui uma decisão/);
+  assert.equal(store.reconcileRemoteSyncInbox().results[0].outcome, "aligned");
+  const audit = store.listAuditLogs(20).find((item) => item.action === "sync.conflict.accept_remote");
+  assert.ok(audit, "the decision must be recorded in the audit log");
+});
+
+test("stale local snapshots and unsupported event types cannot be applied", (t) => {
+  const store = createStore(t);
+  const local = store.saveProduct({ id: "product-stale", name: "Original", sku: "REC-STALE", price: 10, cost: 4, stock: 1 });
+  const remote = { ...local, name: "Remote" };
+  persist(store, [remoteEvent({ id: "event-stale", entityId: local.id, payload: remote })]);
+  store.reconcileRemoteSyncInbox();
+  store.saveProduct({ id: local.id, name: "Changed after comparison", sku: "REC-STALE", price: 10, cost: 4, stock: 1 });
+  assert.throws(() => store.decideSyncInboxConflict({ serverEventId: "event-stale", decision: "accept_remote" }), /mudou desde a análise/);
+
+  persist(store, [remoteEvent({ id: "event-sale-blocked", entityType: "sale", entityId: "sale-1", payload: { id: "sale-1" }, receivedAt: "2026-12-13T12:00:10.000Z" })]);
+  store.reconcileRemoteSyncInbox();
+  assert.throws(() => store.decideSyncInboxConflict({ serverEventId: "event-sale-blocked", decision: "accept_remote" }), /não pode ser aplicado/);
+});
+
+test("manual_merge validates complete entity snapshots and keep_local never mutates records", (t) => {
+  const store = createStore(t);
+  const customer = store.saveCustomer({ id: "customer-merge", name: "Local", document: "111", phone: "11999999999", email: "local@example.test" });
+  const remote = { ...customer, name: "Remote" };
+  persist(store, [remoteEvent({ id: "event-merge", entityType: "customer", entityId: customer.id, payload: remote })]);
+  store.reconcileRemoteSyncInbox();
+  assert.throws(() => store.decideSyncInboxConflict({
+    serverEventId: "event-merge", decision: "manual_merge", manualSnapshot: { id: customer.id, name: "Merged" }
+  }), /incompleto/);
+  const result = store.decideSyncInboxConflict({ serverEventId: "event-merge", decision: "keep_local" });
+  assert.equal(result.success, true);
+  assert.equal(store.listCustomers().find((item) => item.id === customer.id).name, "Local");
+});
