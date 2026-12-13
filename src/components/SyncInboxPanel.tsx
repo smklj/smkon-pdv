@@ -119,6 +119,8 @@ export default function SyncInboxPanel() {
             <div className="sync-inbox-list">
               {filtered.slice(0, 100).map((event) => {
                 const policy = eventPolicy(event.entity_type);
+                const analysis = analysisByEvent.get(event.server_event_id);
+                const outcome = analysis?.outcome ?? "pending";
                 return (
                   <article className="sync-inbox-item" key={event.server_event_id}>
                     <div className="sync-inbox-item-icon"><ArrowDownToLine size={15} /></div>
