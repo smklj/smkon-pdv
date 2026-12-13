@@ -279,6 +279,24 @@ export function openDatabase(filename: string) {
     );
     CREATE INDEX IF NOT EXISTS idx_sync_reconciliation_history_event
       ON sync_reconciliation_history(company_id,branch_id,server_event_id,compared_at);
+    CREATE TABLE IF NOT EXISTS sync_conflict_decisions (
+      id TEXT PRIMARY KEY,
+      server_event_id TEXT NOT NULL,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      decision TEXT NOT NULL CHECK(decision IN ('keep_local','accept_remote','manual_merge')),
+      before_snapshot_json TEXT,
+      remote_snapshot_json TEXT NOT NULL,
+      applied_snapshot_json TEXT,
+      actor_id TEXT,
+      actor_name TEXT,
+      decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(company_id,branch_id,server_event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_conflict_decisions_scope
+      ON sync_conflict_decisions(company_id,branch_id,decided_at);
   `);
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
@@ -1395,6 +1413,82 @@ export function openDatabase(filename: string) {
         WHERE company_id=? AND branch_id=? ORDER BY compared_at DESC,server_event_id DESC LIMIT ?`)
         .all(scope.companyId,scope.branchId,Math.max(1,Math.min(500,Math.trunc(limit)||200)));
       return {compared,results};
+    },
+    decideSyncInboxConflict: (input:{serverEventId:string;decision:"keep_local"|"accept_remote"|"manual_merge";manualSnapshot?:Record<string,unknown>},actor?:OperatorIdentity) => {
+      if(!input?.serverEventId || !["keep_local","accept_remote","manual_merge"].includes(input.decision)) {
+        throw new Error("Decisão de conflito inválida.");
+      }
+      const tx=db.transaction(()=>{
+        const context=db.prepare("SELECT company_id,branch_id FROM sync_context WHERE id=1").get() as
+          {company_id:string|null;branch_id:string|null}|undefined;
+        if(!context?.company_id || !context.branch_id) throw new Error("Vincule uma empresa e filial antes de resolver conflitos.");
+        const event=db.prepare(`SELECT server_event_id,company_id,branch_id,entity_type,entity_id,operation,payload_json
+          FROM sync_inbox WHERE server_event_id=? AND company_id=? AND branch_id=?`)
+          .get(input.serverEventId,context.company_id,context.branch_id) as any;
+        if(!event) throw new Error("Evento não encontrado no vínculo ativo.");
+        const tableByType:Record<string,string>={product:"products",customer:"customers",supplier:"suppliers"};
+        const table=tableByType[event.entity_type];
+        if(!table || event.operation!=="upsert") throw new Error("Este tipo de evento não pode ser aplicado por esta central. Exclusões e dados financeiros/fiscais continuam bloqueados.");
+        const analysis=db.prepare(`SELECT outcome,local_snapshot_json,remote_snapshot_json FROM sync_reconciliation
+          WHERE server_event_id=? AND company_id=? AND branch_id=?`)
+          .get(input.serverEventId,context.company_id,context.branch_id) as any;
+        if(!analysis || !["divergent","remote_only"].includes(analysis.outcome)) {
+          throw new Error("Somente eventos divergentes ou existentes apenas na nuvem podem receber uma decisão.");
+        }
+        const prior=db.prepare(`SELECT decision FROM sync_conflict_decisions
+          WHERE company_id=? AND branch_id=? AND server_event_id=?`)
+          .get(context.company_id,context.branch_id,input.serverEventId) as {decision:string}|undefined;
+        if(prior) throw new Error("Este evento já possui uma decisão registrada. Não é permitido sobrescrever a auditoria.");
+        const current=(db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(event.entity_id) as Record<string,unknown>|undefined)??null;
+        const currentJson=current?JSON.stringify(current):null;
+        if(currentJson!==analysis.local_snapshot_json) throw new Error("O cadastro local mudou desde a análise. Atualize a reconciliação antes de decidir (conflito desatualizado).");
+        let remote:Record<string,unknown>;
+        try { remote=JSON.parse(analysis.remote_snapshot_json); } catch { throw new Error("Snapshot remoto inválido."); }
+        if(!remote || typeof remote!=="object" || Array.isArray(remote) || remote.id!==event.entity_id) {
+          throw new Error("Snapshot remoto não corresponde ao cadastro esperado.");
+        }
+        let applied:Record<string,unknown>|null=current;
+        if(input.decision!=="keep_local") {
+          const candidate=input.decision==="manual_merge"?input.manualSnapshot:remote;
+          if(!candidate || typeof candidate!=="object" || Array.isArray(candidate) || candidate.id!==event.entity_id) {
+            throw new Error("Informe um cadastro mesclado válido com o mesmo identificador.");
+          }
+          const columns=db.prepare(`PRAGMA table_info(${table})`).all() as Array<{name:string}>;
+          const names=columns.map(column=>column.name).sort();
+          const candidateNames=Object.keys(candidate).sort();
+          if(names.length!==candidateNames.length || names.some((name,index)=>name!==candidateNames[index])) {
+            throw new Error("O cadastro recebido está incompleto ou contém campos não suportados.");
+          }
+          for(const column of columns) {
+            const value=candidate[column.name];
+            if(value===undefined || (value!==null && !["string","number"].includes(typeof value))) {
+              throw new Error("O cadastro contém campo com tipo inválido.");
+            }
+            if(typeof value==="number" && !Number.isFinite(value)) throw new Error("O cadastro contém número inválido.");
+          }
+          const values=columns.map(column=>candidate[column.name]);
+          if(current) {
+            const assignments=columns.filter(column=>column.name!=="id").map(column=>`${column.name}=?`).join(",");
+            const updateValues=columns.filter(column=>column.name!=="id").map(column=>candidate[column.name]);
+            db.prepare(`UPDATE ${table} SET ${assignments} WHERE id=?`).run(...updateValues,event.entity_id);
+          } else {
+            db.prepare(`INSERT INTO ${table} (${names.join(",")}) VALUES (${names.map(()=>"?").join(",")})`).run(...names.map(name=>candidate[name]));
+          }
+          applied=(db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(event.entity_id) as Record<string,unknown>)??null;
+        }
+        const appliedJson=applied?JSON.stringify(applied):null;
+        db.prepare(`INSERT INTO sync_conflict_decisions
+          (id,server_event_id,company_id,branch_id,entity_type,entity_id,decision,before_snapshot_json,
+           remote_snapshot_json,applied_snapshot_json,actor_id,actor_name)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(),event.server_event_id,context.company_id,context.branch_id,
+            event.entity_type,event.entity_id,input.decision,currentJson,analysis.remote_snapshot_json,appliedJson,actor?.id??null,actor?.name??"Operador");
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
+          .run(randomUUID(),event.entity_type,event.entity_id,"sync.conflict."+input.decision,
+            JSON.stringify({serverEventId:event.server_event_id,companyId:context.company_id,branchId:context.branch_id,
+              actor:actor?{id:actor.id,name:actor.name}:null,before:currentJson,remote:analysis.remote_snapshot_json,applied:appliedJson}));
+        return {success:true,decision:input.decision,appliedSnapshot:applied};
+      });
+      return tx();
     },
     getSyncOutboxStats: () => db.prepare(`SELECT
       SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END) AS pending,
