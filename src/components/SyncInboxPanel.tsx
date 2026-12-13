@@ -15,7 +15,7 @@ const sensitiveTypes = new Set(["sale", "purchase", "stock_movement", "cash_sess
 
 function eventPolicy(entityType: string) {
   const type = entityType.toLowerCase();
-  if (catalogTypes.has(type)) return { label: "Cadastro · revisão necessária", tone: "catalog", detail: "Pode alterar cadastros e referências locais. Exige comparação por registro antes de aplicar." };
+  if (catalogTypes.has(type)) return { label: "Cadastro · revisão necessária", tone: "catalog", detail: "Pode alterar cadastros e referências locais. A comparação é somente leitura; aplicação ainda depende de política e aprovação." };
   if (sensitiveTypes.has(type)) return { label: "Sensível · revisão obrigatória", tone: "sensitive", detail: "Afeta estoque, caixa, financeiro ou fiscal. Não aplicar por sobrescrita; exige reconciliação auditável." };
   return { label: "Tipo não mapeado", tone: "unknown", detail: "O aplicativo ainda não possui política de reconciliação para este tipo de evento." };
 }
@@ -97,7 +97,7 @@ export default function SyncInboxPanel() {
       <div className="sync-inbox-body">
         <div className="sync-inbox-warning">
           <ShieldAlert size={16} />
-          <span>Modo seguro: esta tela não altera produtos, estoque, vendas, caixa ou documentos fiscais. A aplicação automática permanece bloqueada até existir comparação de estado e regras de conflito testadas.</span>
+          <span>Modo seguro: esta tela não altera produtos, estoque, vendas, caixa ou documentos fiscais. A comparação de cadastros está disponível em modo somente leitura. A aplicação continua bloqueada até políticas específicas e testes ponta a ponta.</span>
         </div>
         <div className="sync-inbox-metrics">
           <div><strong>{counts.total}</strong><span>Recebidos</span></div>
