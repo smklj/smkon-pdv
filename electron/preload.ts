@@ -82,6 +82,7 @@ contextBridge.exposeInMainWorld("smkon", {
   listRemoteSyncInbox: () => ipcRenderer.invoke("sync:inbox:list"),
   getSyncInboxStats: () => ipcRenderer.invoke("sync:inbox:stats"),
   reconcileRemoteSyncInbox: () => ipcRenderer.invoke("sync:inbox:reconcile"),
+  decideRemoteSyncConflict: (input: {serverEventId:string;decision:"keep_local"|"accept_remote"|"manual_merge";manualSnapshot?:Record<string,unknown>}) => ipcRenderer.invoke("sync:inbox:decide",input),
   backupDatabase: () => ipcRenderer.invoke("database:backup"),
   restoreDatabase: () => ipcRenderer.invoke("database:restore")
 });
