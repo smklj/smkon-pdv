@@ -221,3 +221,41 @@ test("manual_merge validates complete entity snapshots and keep_local never muta
   assert.equal(result.success, true);
   assert.equal(store.listCustomers().find((item) => item.id === customer.id).name, "Local");
 });
+
+
+test("two independent terminals reconcile and explicitly accept a catalog update", (t) => {
+  const terminalA = createStore(t);
+  const terminalB = createStore(t);
+  terminalA.setSyncContext({ companyId: "company-a", branchId: "branch-a", terminalId: "terminal-a", installationId: "install-a" });
+  terminalB.setSyncContext({ companyId: "company-a", branchId: "branch-a", terminalId: "terminal-b", installationId: "install-b" });
+
+  const initial = { id: "shared-product", name: "Produto inicial", sku: "MULTI-001", price: 10, cost: 5, stock: 8 };
+  terminalA.saveProduct(initial);
+  terminalB.saveProduct(initial);
+
+  const updatedByA = { ...initial, name: "Produto atualizado no terminal A", price: 13, stock: 7 };
+  terminalA.saveProduct(updatedByA);
+
+  // Simulate the server delivering terminal A's complete event snapshot to terminal B.
+  persist(terminalB, [remoteEvent({
+    id: "event-from-terminal-a",
+    entityId: initial.id,
+    payload: updatedByA,
+    receivedAt: "2026-12-13T12:30:00.000Z"
+  })]);
+
+  const compared = terminalB.reconcileRemoteSyncInbox();
+  assert.equal(compared.results[0].outcome, "divergent");
+  assert.equal(terminalB.listProducts().find((item) => item.id === initial.id).name, "Produto inicial");
+
+  terminalB.decideSyncInboxConflict({
+    serverEventId: "event-from-terminal-a",
+    decision: "accept_remote"
+  }, { id: "operator-b", name: "Operador terminal B", role: "admin" });
+
+  const finalA = terminalA.listProducts().find((item) => item.id === initial.id);
+  const finalB = terminalB.listProducts().find((item) => item.id === initial.id);
+  assert.deepEqual(finalB, finalA, "both terminals must converge on the accepted complete snapshot");
+  assert.equal(terminalB.reconcileRemoteSyncInbox().results[0].outcome, "aligned");
+  assert.equal(terminalB.getSyncOutboxStats().pending, 1, "applying a remote decision must not enqueue a duplicate local mutation");
+});
