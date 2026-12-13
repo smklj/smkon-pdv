@@ -505,3 +505,13 @@ tbody tr:hover{background:#fafbfd}
 .sync-event-details pre{max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0;padding:10px;border-radius:7px;background:#f5f7f9;color:#374151;font-size:9px;line-height:1.5}
 .sync-event-details>small{display:block;color:#8b95a3;font-size:8px;overflow-wrap:anywhere}
 @media(max-width:620px){.sync-inbox-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.sync-inbox-filters{overflow-x:auto;flex-wrap:nowrap;padding-bottom:2px}.sync-inbox-filters button{white-space:nowrap}}
+
+
+.sync-reconcile-status{display:inline-flex;align-items:center;border-radius:999px;padding:4px 8px;font-size:11px;font-weight:700;background:#eef1f5;color:#475467}
+.sync-reconcile-aligned{background:#e8f7ee;color:#167344}
+.sync-reconcile-remote_only{background:#eaf2ff;color:#2457a6}
+.sync-reconcile-divergent,.sync-reconcile-delete_review{background:#fff2df;color:#965b12}
+.sync-reconcile-absent{background:#f1f2f4;color:#596273}
+.sync-reconcile-unsupported,.sync-reconcile-pending{background:#f2edff;color:#6841a5}
+.sync-reconcile-note{margin:7px 0;padding:8px 10px;border-left:3px solid #d79a3d;background:#fff8ed;border-radius:5px;color:#75501d;font-size:12px}
+.sync-event-details pre{max-height:240px;overflow:auto}
