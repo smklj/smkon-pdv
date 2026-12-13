@@ -267,6 +267,18 @@ export function openDatabase(filename: string) {
     );
     CREATE INDEX IF NOT EXISTS idx_sync_reconciliation_scope
       ON sync_reconciliation(company_id,branch_id,outcome,compared_at);
+    CREATE TABLE IF NOT EXISTS sync_reconciliation_history (
+      id TEXT PRIMARY KEY,
+      server_event_id TEXT NOT NULL,
+      company_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      local_snapshot_json TEXT,
+      remote_snapshot_json TEXT NOT NULL,
+      compared_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_reconciliation_history_event
+      ON sync_reconciliation_history(company_id,branch_id,server_event_id,compared_at);
   `);
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_single_open ON cash_sessions(status) WHERE status='open'");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
@@ -1316,6 +1328,12 @@ export function openDatabase(filename: string) {
           server_event_id:string;company_id:string;branch_id:string;entity_type:string;entity_id:string;
           operation:"upsert"|"delete";payload_json:string;
         }>;
+      const latestHistory=db.prepare(`SELECT outcome,local_snapshot_json,remote_snapshot_json
+        FROM sync_reconciliation_history WHERE company_id=? AND branch_id=? AND server_event_id=?
+        ORDER BY compared_at DESC,id DESC LIMIT 1`);
+      const saveHistory=db.prepare(`INSERT INTO sync_reconciliation_history
+        (id,server_event_id,company_id,branch_id,outcome,local_snapshot_json,remote_snapshot_json,compared_at)
+        VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`);
       const save=db.prepare(`INSERT INTO sync_reconciliation
         (server_event_id,company_id,branch_id,entity_type,entity_id,outcome,local_snapshot_json,remote_snapshot_json,compared_at)
         VALUES (@server_event_id,@company_id,@branch_id,@entity_type,@entity_id,@outcome,@local_snapshot_json,@remote_snapshot_json,CURRENT_TIMESTAMP)
@@ -1348,16 +1366,28 @@ export function openDatabase(filename: string) {
               }
             }
           }
+          const localSnapshot=local?JSON.stringify(local):null;
+          const remoteSnapshot=JSON.stringify(remote);
+          const previous=latestHistory.get(scope.companyId,scope.branchId,event.server_event_id) as
+            {outcome:string;local_snapshot_json:string|null;remote_snapshot_json:string}|undefined;
+          if(!previous || previous.outcome!==outcome || previous.local_snapshot_json!==localSnapshot
+            || previous.remote_snapshot_json!==remoteSnapshot) {
+            saveHistory.run(randomUUID(),event.server_event_id,scope.companyId,scope.branchId,outcome,
+              localSnapshot,remoteSnapshot);
+          }
           save.run({server_event_id:event.server_event_id,company_id:scope.companyId,branch_id:scope.branchId,
             entity_type:event.entity_type,entity_id:event.entity_id,outcome,
-            local_snapshot_json:local?JSON.stringify(local):null,remote_snapshot_json:JSON.stringify(remote)});
+            local_snapshot_json:localSnapshot,remote_snapshot_json:remoteSnapshot});
           compared++;
         }
         return compared;
       });
       const compared=tx(events);
       const results=db.prepare(`SELECT server_event_id,entity_type,entity_id,outcome,compared_at,
-        local_snapshot_json,remote_snapshot_json FROM sync_reconciliation
+        local_snapshot_json,remote_snapshot_json,
+        (SELECT COUNT(*) FROM sync_reconciliation_history h WHERE h.server_event_id=sync_reconciliation.server_event_id
+          AND h.company_id=sync_reconciliation.company_id AND h.branch_id=sync_reconciliation.branch_id) AS history_count
+        FROM sync_reconciliation
         WHERE company_id=? AND branch_id=? ORDER BY compared_at DESC,server_event_id DESC LIMIT ?`)
         .all(scope.companyId,scope.branchId,Math.max(1,Math.min(500,Math.trunc(limit)||200)));
       return {compared,results};
