@@ -2,7 +2,7 @@ import { app, ipcMain, safeStorage } from "electron";
 import { createClient, type Session } from "@supabase/supabase-js";
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 const SUPABASE_URL = "https://xupnslgygooozxfslaau.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_b4_a6fy2i-INkJN4ZGJWlw_BcvIl6yM";
@@ -174,6 +174,62 @@ export function registerCloudAuthHandlers(): void {
     const result = data as { company_id: string; branch_id: string; terminal_id: string };
     if (!result?.company_id || !result.branch_id || !result.terminal_id) throw new Error("O servidor não retornou os identificadores da empresa, filial e terminal.");
     return { ...result, installation_id: clean.installation_id };
+  });
+
+  ipcMain.handle("cloud-auth:create-terminal-invitation", async (event, input: {
+    companyId: string; branchId: string; role: "manager" | "cashier" | "inventory" | "viewer";
+  }) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData.user) throw new Error("Entre na conta SMKON antes de gerar um convite.");
+    const companyId = String(input?.companyId || "");
+    const branchId = String(input?.branchId || "");
+    const role = input?.role;
+    if (!/^[0-9a-f-]{36}$/i.test(companyId) || !/^[0-9a-f-]{36}$/i.test(branchId) ||
+        !["manager", "cashier", "inventory", "viewer"].includes(role)) {
+      throw new Error("Dados do convite inválidos.");
+    }
+    const token = randomBytes(32).toString("base64url");
+    const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+    const { data, error } = await supabase.rpc("create_terminal_invitation", {
+      p_company_id: companyId,
+      p_branch_id: branchId,
+      p_role: role,
+      p_token_hash: tokenHash
+    });
+    if (error) throw new Error(error.message);
+    const result = data as { invitation_id?: string; expires_at?: string };
+    if (!result?.invitation_id || !result.expires_at) throw new Error("O servidor não confirmou a criação do convite.");
+    return { token, expires_at: result.expires_at };
+  });
+
+  ipcMain.handle("cloud-auth:accept-terminal-invitation", async (event, input: {
+    token: string; terminalName: string;
+  }) => {
+    assertTrustedFrame(event);
+    await restoreSession();
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData.user) throw new Error("Entre na conta SMKON antes de vincular este terminal.");
+    const token = String(input?.token || "").trim();
+    const terminalName = String(input?.terminalName || "").trim().slice(0, 80);
+    if (!/^[A-Za-z0-9_-]{40,60}$/.test(token) || terminalName.length < 2) {
+      throw new Error("Informe um convite válido e o nome deste terminal.");
+    }
+    const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+    const localInstallationId = installationId();
+    const { data, error } = await supabase.rpc("accept_terminal_invitation", {
+      p_token_hash: tokenHash,
+      p_terminal_name: terminalName,
+      p_installation_id: localInstallationId,
+      p_app_version: app.getVersion()
+    });
+    if (error) throw new Error(error.message);
+    const result = data as { company_id?: string; branch_id?: string; terminal_id?: string };
+    if (!result?.company_id || !result.branch_id || !result.terminal_id) {
+      throw new Error("O servidor não confirmou o vínculo deste terminal.");
+    }
+    return { ...result, installation_id: localInstallationId };
   });
 
   ipcMain.handle("cloud-auth:sign-out", async (event) => {
