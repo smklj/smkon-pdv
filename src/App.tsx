@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
-  Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined,
+  Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined, Cloud,
   CircleDollarSign, ClipboardList, CreditCard, LayoutDashboard, Package,
   Plus, Search, Settings, ShoppingCart, Store, Wallet, X, Check, LogOut,
   Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
+import SaaSOnboardingPanel from "./components/SaaSOnboardingPanel";
+import SyncInboxPanel from "./components/SyncInboxPanel";
 import type {
   AuditLogEntry, CashSession, Customer, FiscalDocument, FiscalSettings, HeldSale,
   PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
@@ -29,6 +31,16 @@ function BrandMark({ className = "" }: BrandProps) {
 function BrandLogo({ className = "" }: BrandProps) {
   return <img className={className} src="./branding/logo_principal.webp" alt="SMKON — Plataforma de Operação Digital" />;
 }
+
+const operatorPermissionOptions = [
+  { key: "products", label: "Produtos", description: "Cadastrar, editar e inativar produtos." },
+  { key: "stock", label: "Estoque", description: "Consultar análises e realizar ajustes de estoque." },
+  { key: "suppliers", label: "Fornecedores", description: "Cadastrar e editar fornecedores." },
+  { key: "purchases", label: "Compras", description: "Registrar recebimentos e consultar compras." },
+  { key: "finance", label: "Financeiro", description: "Consultar contas a pagar e registrar pagamentos." },
+  { key: "reports", label: "Relatórios", description: "Consultar relatórios gerenciais." },
+  { key: "fiscal", label: "Fiscal avançado", description: "Alterar configurações fiscais e cancelar documentos." }
+] as const;
 
 type CartItem = { product: Product; quantity: number; discountAmount: number };
 
@@ -73,16 +85,25 @@ export default function App() {
   const [page, setPage] = useState("Visão geral");
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator" } | null>(null);
+  const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator"; permissions?:string[]|null } | null>(null);
   const [authPin, setAuthPin] = useState("");
+  const [cloudStatus, setCloudStatus] = useState<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>({configured:false,authenticated:false,user:null});
+  const [cloudEmail, setCloudEmail] = useState("");
+  const [cloudPassword, setCloudPassword] = useState("");
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudError, setCloudError] = useState("");
+  const [syncContext, setSyncContext] = useState<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}|null>(null);
+  const [syncStats, setSyncStats] = useState<{pending:number|null;synced:number|null}>({pending:null,synced:null});
+  const [syncBusy, setSyncBusy] = useState(false);
   const [setupName, setSetupName] = useState("");
   const [setupPin, setSetupPin] = useState("");
   const [setupPinConfirm, setSetupPinConfirm] = useState("");
   const [authError, setAuthError] = useState("");
 
-  const [operators, setOperators] = useState<Array<{ id: string; name: string; role: "admin" | "operator"; active: number; created_at: string }>>([]);
+  const [operators, setOperators] = useState<Array<{ id: string; name: string; role: "admin" | "operator"; active: number; created_at: string; last_login_at:string|null; permissions:string[]|null }>>([]);
   const [showOperatorForm, setShowOperatorForm] = useState(false);
-  const [operatorForm, setOperatorForm] = useState({ name: "", pin: "", role: "operator" as "admin" | "operator" });
+  const [editingOperatorId, setEditingOperatorId] = useState<string|null>(null);
+  const [operatorForm, setOperatorForm] = useState({ name: "", pin: "", role: "operator" as "admin" | "operator", permissions: [] as string[] });
   const [pinResetTarget, setPinResetTarget] = useState<{ id: string; name: string } | null>(null);
   const [newOperatorPin, setNewOperatorPin] = useState("");
 
@@ -201,12 +222,41 @@ export default function App() {
   const emptyProductForm = { name: "", sku: "", barcode: "", category: "Geral", size: "", color: "", ncm: "61091000", cfop: "5102", csosn: "102", unit: "UN", origin: "0", price: "", cost: "", stock: "" };
   const [productForm, setProductForm] = useState(emptyProductForm);
 
+  async function refreshCloudPanel() {
+    const [status, context, stats] = await Promise.all([window.smkon.cloudAuthStatus(), window.smkon.getSyncContext(), window.smkon.getSyncOutboxStats()]);
+    setCloudStatus(status); setSyncContext(context); setSyncStats(stats);
+  }
+
+  async function signInCloud(e: FormEvent) {
+    e.preventDefault(); setCloudBusy(true); setCloudError("");
+    try { await window.smkon.cloudSignIn(cloudEmail.trim(), cloudPassword); setCloudPassword(""); await refreshCloudPanel(); setNotice("Conta SMKON conectada à nuvem."); }
+    catch (error) { setCloudError(error instanceof Error ? error.message : "Não foi possível conectar à nuvem."); }
+    finally { setCloudBusy(false); }
+  }
+
+  async function signOutCloud() {
+    setCloudBusy(true); setCloudError("");
+    try { await window.smkon.cloudSignOut(); await refreshCloudPanel(); setNotice("Conta desconectada. Os dados locais continuam disponíveis."); }
+    catch (error) { setCloudError(error instanceof Error ? error.message : "Não foi possível desconectar."); }
+    finally { setCloudBusy(false); }
+  }
+
+  async function runCloudSync() {
+    setSyncBusy(true); setCloudError("");
+    try { const result = await window.smkon.runCloudSyncNow(); await refreshCloudPanel(); setNotice(result.skipped ? `Sincronização não executada: ${result.skipped}` : `Sincronização concluída: ${result.accepted} evento(s) aceito(s), ${result.failed} falha(s).`); }
+    catch (error) { setCloudError(error instanceof Error ? error.message : "Falha na sincronização."); }
+    finally { setSyncBusy(false); }
+  }
+
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
+    const productsAccess = admin || authUser.permissions?.includes("products") === true;
+    const purchasesAccess = admin || authUser.permissions?.includes("purchases") === true;
+    const financeAccess = admin || authUser.permissions?.includes("finance") === true;
     const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, pu, pa] = await Promise.all([
       window.smkon.listProducts(),
-      admin ? window.smkon.listAllProducts() : window.smkon.listProducts(),
+      productsAccess ? window.smkon.listAllProducts() : window.smkon.listProducts(),
       window.smkon.listSales(),
       window.smkon.currentCash(),
       window.smkon.listCustomers(),
@@ -220,8 +270,8 @@ export default function App() {
       window.smkon.getFiscalSettings(),
       window.smkon.listFiscalDocuments(),
       window.smkon.getPaymentIntegrations(),
-      admin ? window.smkon.listPurchases() : Promise.resolve([]),
-      admin ? window.smkon.listPayables() : Promise.resolve([])
+      purchasesAccess ? window.smkon.listPurchases() : Promise.resolve([]),
+      financeAccess ? window.smkon.listPayables() : Promise.resolve([])
     ]);
     setProducts(p); setAllProducts(ap); setSales(s); setCash(c);
     setCustomers(cu); setSuppliers(su); setMovements(mv);
@@ -251,10 +301,11 @@ export default function App() {
   }, []);
 
   useEffect(() => { if (authUser) refresh().catch((e) => setNotice(e.message)); }, [authUser]);
+  useEffect(() => { if (authUser?.role === "admin") refreshCloudPanel().catch((e) => setCloudError(e instanceof Error ? e.message : "Falha ao consultar a nuvem.")); }, [authUser]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Operadores") window.smkon.listOperators().then(setOperators).catch((e) => setNotice(e.message)); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Financeiro") loadFinancialReport(); }, [authUser, page]);
-  useEffect(() => { if (authUser?.role === "admin" && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
-  useEffect(() => { if (authUser?.role === "admin" && page === "Estoque") loadInventoryInsights(); }, [authUser, page]);
+  useEffect(() => { if (authUser && (authUser.role === "admin" || authUser.permissions?.includes("reports")) && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
+  useEffect(() => { if (authUser && (authUser.role === "admin" || authUser.permissions?.includes("stock")) && page === "Estoque") loadInventoryInsights(); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Configurações") loadPrinterConfiguration(); }, [authUser, page]);
   useEffect(() => { if (!notice) return; const t = setTimeout(() => setNotice(""), 4500); return () => clearTimeout(t); }, [notice]);
 
@@ -465,17 +516,44 @@ export default function App() {
   }
 
   function addOperator() {
-    setOperatorForm({ name: "", pin: "", role: "operator" });
+    setEditingOperatorId(null);
+    setOperatorForm({ name: "", pin: "", role: "operator", permissions: [] });
     setShowOperatorForm(true);
+  }
+
+  function editOperator(operator: typeof operators[number]) {
+    setEditingOperatorId(operator.id);
+    setOperatorForm({ name: operator.name, pin: "", role: operator.role, permissions: operator.permissions || [] });
+    setShowOperatorForm(true);
+  }
+
+  function toggleOperatorPermission(permission: string) {
+    setOperatorForm(current => ({
+      ...current,
+      permissions: current.permissions.includes(permission)
+        ? current.permissions.filter(item => item !== permission)
+        : [...current.permissions, permission]
+    }));
   }
 
   async function saveOperator(e: FormEvent) {
     e.preventDefault();
     try {
-      await window.smkon.createOperator(operatorForm.name, operatorForm.pin, operatorForm.role);
-      setShowOperatorForm(false); setOperatorForm({ name: "", pin: "", role: "operator" });
-      setOperators(await window.smkon.listOperators()); setNotice("Usuário criado. Entregue o PIN diretamente ao operador.");
-    } catch (error) { setNotice(error instanceof Error ? error.message : "Não foi possível criar o usuário."); }
+      if (editingOperatorId) {
+        await window.smkon.updateOperator(editingOperatorId, {
+          name: operatorForm.name, role: operatorForm.role,
+          permissions: operatorForm.role === "operator" ? operatorForm.permissions : []
+        });
+        setNotice("Perfil e permissões atualizados. As novas regras serão aplicadas às próximas operações.");
+      } else {
+        await window.smkon.createOperator(operatorForm.name, operatorForm.pin, operatorForm.role,
+          operatorForm.role === "operator" ? operatorForm.permissions : []);
+        setNotice("Usuário criado. Entregue o PIN diretamente ao operador.");
+      }
+      setShowOperatorForm(false); setEditingOperatorId(null);
+      setOperatorForm({ name: "", pin: "", role: "operator", permissions: [] });
+      setOperators(await window.smkon.listOperators());
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Não foi possível salvar o usuário."); }
   }
 
   async function toggleOperator(operator: { id: string; name: string; active: number }) {
@@ -976,7 +1054,8 @@ export default function App() {
     { name: "Financeiro", icon: Wallet },
     { name: "Relatórios", icon: ChartNoAxesCombined },
     { name: "Operadores", icon: Settings },
-    { name: "Configurações", icon: Settings }
+    { name: "Configurações", icon: Settings },
+    { name: "SaaS & Nuvem", icon: Cloud }
   ];
 
   if (!authReady) {
@@ -1018,7 +1097,16 @@ export default function App() {
     );
   }
 
-  const visibleNav = nav.filter((item) => authUser.role === "admin" || ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Notas Fiscais", "Financeiro"].includes(item.name));
+  const operatorNavPermission:Record<string,string> = {
+    "Produtos":"products", "Estoque":"stock", "Fornecedores":"suppliers",
+    "Compras":"purchases", "Relatórios":"reports", "Notas Fiscais":"fiscal"
+  };
+  const visibleNav = nav.filter((item) => {
+    if (authUser.role === "admin") return true;
+    const base = ["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Notas Fiscais", "Financeiro"];
+    const extra = operatorNavPermission[item.name];
+    return base.includes(item.name) || (!!extra && !!authUser.permissions?.includes(extra));
+  });
   const filteredSales = sales.filter((s) => {
     if (salesStatusFilter !== "all" && s.status !== salesStatusFilter) return false;
     const term = salesSearch.trim().toLowerCase();
@@ -1129,6 +1217,52 @@ export default function App() {
                 </div>
               </div>
             </div>
+          </section>
+        )}
+
+        {page === "SaaS & Nuvem" && authUser.role === "admin" && (
+          <section className="content saas-page">
+            <div className="saas-intro">
+              <div><span className="eyebrow">SMKON CLOUD PLATFORM</span><h2>Seu negócio conectado.</h2><p>Gerencie a conexão da conta, acompanhe a fila de sincronização e mantenha o PDV local operando mesmo sem internet.</p></div>
+              <div className={`saas-status ${cloudStatus.authenticated ? "is-connected" : "is-disconnected"}`}><span className="online-dot" />{cloudStatus.authenticated ? "Conta conectada" : "Conta desconectada"}</div>
+            </div>
+            <SaaSOnboardingPanel />
+            <div className="saas-metrics">
+              <div className="saas-metric"><span>Eventos pendentes</span><b>{syncStats.pending ?? "—"}</b><small>Aguardando envio à nuvem</small></div>
+              <div className="saas-metric"><span>Eventos sincronizados</span><b>{syncStats.synced ?? "—"}</b><small>Confirmados pelo servidor</small></div>
+              <div className="saas-metric"><span>Autenticação</span><b>{cloudStatus.authenticated ? "Ativa" : "Inativa"}</b><small>{cloudStatus.configured ? "Supabase configurado" : "Credenciais não configuradas"}</small></div>
+            </div>
+            <div className="saas-columns">
+              <div className="panel saas-panel">
+                <div className="panel-head"><div><h3>Conta SMKON</h3><p>Acesso seguro à plataforma em nuvem</p></div><Cloud size={20} /></div>
+                <div className="saas-panel-body">
+                  {cloudStatus.authenticated ? <>
+                    <div className="saas-account"><div className="saas-account-avatar">{(cloudStatus.user?.email || "SM").slice(0,2).toUpperCase()}</div><div><b>{cloudStatus.user?.email || "Usuário autenticado"}</b><span>Identidade Supabase Auth</span></div><CheckCircle2 size={19} /></div>
+                    <button className="secondary" disabled={cloudBusy} onClick={signOutCloud}>Desconectar conta</button>
+                  </> : <form className="saas-login" onSubmit={signInCloud}>
+                    <p>Entre com o usuário criado no ambiente SMKON. O login do PDV local continua independente.</p>
+                    <label>E-mail corporativo<input type="email" required autoComplete="username" value={cloudEmail} onChange={(e) => setCloudEmail(e.target.value)} placeholder="voce@empresa.com.br" /></label>
+                    <label>Senha<input type="password" required autoComplete="current-password" value={cloudPassword} onChange={(e) => setCloudPassword(e.target.value)} placeholder="Sua senha da conta" /></label>
+                    <button className="primary" type="submit" disabled={cloudBusy || !cloudStatus.configured}>{cloudBusy ? "Conectando..." : "Conectar à SMKON Cloud"}</button>
+                    {!cloudStatus.configured && <small>As credenciais do Supabase ainda não estão configuradas neste terminal.</small>}
+                  </form>}
+                  {cloudError && <div className="auth-error">{cloudError}</div>}
+                </div>
+              </div>
+              <div className="panel saas-panel">
+                <div className="panel-head"><div><h3>Sincronização e dispositivo</h3><p>Estado local da instalação e fila de eventos</p></div><RefreshCw size={19} /></div>
+                <div className="saas-panel-body">
+                  <div className="saas-detail"><span>Empresa vinculada</span><b>{syncContext?.company_id || "Não vinculada"}</b></div>
+                  <div className="saas-detail"><span>Filial</span><b>{syncContext?.branch_id || "Não vinculada"}</b></div>
+                  <div className="saas-detail"><span>Terminal</span><b>{syncContext?.terminal_id || "Não vinculado"}</b></div>
+                  <div className="saas-detail"><span>ID desta instalação</span><b>{syncContext?.installation_id || "Não definido"}</b></div>
+                  <div className="saas-actions"><button className="secondary" onClick={() => refreshCloudPanel().catch((e) => setCloudError(e.message))} disabled={cloudBusy || syncBusy}><RefreshCw size={15}/> Atualizar status</button><button className="primary" onClick={runCloudSync} disabled={!cloudStatus.authenticated || syncBusy}>{syncBusy ? "Sincronizando..." : "Sincronizar agora"}</button></div>
+                  <small className="saas-footnote">A sincronização só envia eventos quando a empresa, filial e terminal estiverem vinculados. Os dados locais permanecem disponíveis durante indisponibilidade da internet.</small>
+                </div>
+              </div>
+            </div>
+            <div className="saas-notice"><CheckCircle2 size={18}/><div><b>Arquitetura local-first</b><p>Vendas, estoque e operação continuam no SQLite deste computador. A conexão em nuvem é complementar; esta tela não altera nem migra automaticamente os dados históricos locais.</p></div></div>
+            <SyncInboxPanel />
           </section>
         )}
 
@@ -1648,7 +1782,7 @@ export default function App() {
               {!cashSessions.length && <Empty text="Nenhuma sessão de caixa registrada." />}
             </div>
 
-            {authUser.role === "admin" && (
+            {(authUser.role === "admin" || authUser.permissions?.includes("finance")) && (
               <div className="panel finance-report movement-panel">
                 <div className="panel-head"><div><h3>Fluxo financeiro consolidado</h3><p>Entradas de vendas e saídas de pagamentos a fornecedores no período selecionado.</p></div><button className="secondary" onClick={loadFinancialReport}>Atualizar relatório</button></div>
                 <div className="report-filters"><label>De <input type="date" value={reportFrom} onChange={(e) => setReportFrom(e.target.value)} /></label><label>Até <input type="date" value={reportTo} onChange={(e) => setReportTo(e.target.value)} /></label></div>
@@ -1672,7 +1806,7 @@ export default function App() {
               </div>
             )}
 
-            {authUser.role === "admin" && (
+            {(authUser.role === "admin" || authUser.permissions?.includes("finance")) && (
               <div className="panel table-wrap movement-panel">
                 <div className="panel-head"><div><h3>Contas a pagar · fornecedores</h3><p>Parcelas geradas no recebimento das compras, com vencimentos e pagamentos independentes.</p></div></div>
                 <div className="stats" style={{ padding: "16px 16px 0" }}>
@@ -1757,21 +1891,22 @@ export default function App() {
             </div>
             <div className="panel table-wrap">
               <table>
-                <thead><tr><th>USUÁRIO</th><th>PERFIL</th><th>STATUS</th><th>AÇÕES</th></tr></thead>
+                <thead><tr><th>USUÁRIO</th><th>PERFIL</th><th>STATUS</th><th>ÚLTIMO ACESSO</th><th>AÇÕES</th></tr></thead>
                 <tbody>
                   {operators.map((operator) => (
                     <tr key={operator.id}>
                       <td className="strong">{operator.name}</td>
                       <td>{operator.role === "admin" ? "Administrador" : "Operador de caixa"}</td>
                       <td><span className={`pill ${operator.active === 1 ? "pill-ok" : "pill-warn"}`}>{operator.active === 1 ? "Ativo" : "Inativo"}</span></td>
-                      <td className="actions-cell"><button className="table-action print-action" onClick={() => resetOperatorPin(operator)}>Redefinir PIN</button><button className="table-action" onClick={() => toggleOperator(operator)}>{operator.active === 1 ? "Inativar" : "Reativar"}</button></td>
+                      <td>{operator.last_login_at ? dateTime(operator.last_login_at) : "Nunca acessou"}</td>
+                      <td className="actions-cell"><button className="table-action print-action" onClick={() => editOperator(operator)}>Editar</button><button className="table-action print-action" onClick={() => resetOperatorPin(operator)}>Redefinir PIN</button><button className="table-action" onClick={() => toggleOperator(operator)}>{operator.active === 1 ? "Inativar" : "Reativar"}</button></td>
                     </tr>
                   ))}
                 </tbody>
               </table>
               {!operators.length && <Empty text="Nenhum usuário cadastrado." />}
             </div>
-            <div className="panel permission-note"><b>Permissões por perfil</b><p><strong>Administrador:</strong> acesso total, cadastro, estoque, relatórios, auditoria, usuários, backup e restauração.</p><p><strong>Operador:</strong> frente de caixa, clientes, vendas, impressão de comprovantes e operações de abertura/fechamento de caixa.</p></div>
+            <div className="panel permission-note"><b>Controle de acesso</b><p><strong>Administrador:</strong> acesso total ao sistema e à gestão de usuários.</p><p><strong>Operador:</strong> mantém as permissões padrão de caixa. O administrador pode liberar módulos adicionais individualmente; as verificações são feitas no processo principal, não apenas na interface.</p></div>
           </section>
         )}
 
@@ -2126,11 +2261,12 @@ export default function App() {
       {showOperatorForm && (
         <div className="modal-backdrop">
           <form className="modal small-modal" onSubmit={saveOperator}>
-            <div className="modal-head"><div><h2>Novo usuário</h2><p>Crie um acesso individual para este terminal.</p></div><button type="button" className="icon-btn" onClick={() => setShowOperatorForm(false)}><X /></button></div>
+            <div className="modal-head"><div><h2>{editingOperatorId ? "Editar usuário" : "Novo usuário"}</h2><p>{editingOperatorId ? "Atualize o perfil e os acessos deste usuário." : "Crie um acesso individual para este terminal."}</p></div><button type="button" className="icon-btn" onClick={() => { setShowOperatorForm(false); setEditingOperatorId(null); }}><X /></button></div>
             <label>Nome<input required autoFocus value={operatorForm.name} onChange={(e) => setOperatorForm({ ...operatorForm, name: e.target.value })} /></label>
-            <label>PIN numérico (6 a 12 dígitos)<input required type="password" inputMode="numeric" minLength={6} maxLength={12} value={operatorForm.pin} onChange={(e) => setOperatorForm({ ...operatorForm, pin: e.target.value.replace(/\D/g, "") })} /></label>
+            {!editingOperatorId && <label>PIN numérico (6 a 12 dígitos)<input required type="password" inputMode="numeric" minLength={6} maxLength={12} value={operatorForm.pin} onChange={(e) => setOperatorForm({ ...operatorForm, pin: e.target.value.replace(/\D/g, "") })} /></label>}
             <label>Perfil<select value={operatorForm.role} onChange={(e) => setOperatorForm({ ...operatorForm, role: e.target.value as "admin" | "operator" })}><option value="operator">Operador de caixa</option><option value="admin">Administrador</option></select></label>
-            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowOperatorForm(false)}>Cancelar</button><button className="primary">Criar usuário</button></div>
+            {operatorForm.role === "operator" && <div className="permission-editor"><b>Permissões adicionais</b><p>O operador mantém o acesso padrão ao caixa. Marque os módulos que ele também poderá administrar.</p>{operatorPermissionOptions.map(option => <label className="permission-option" key={option.key}><input type="checkbox" checked={operatorForm.permissions.includes(option.key)} onChange={() => toggleOperatorPermission(option.key)} /><span><strong>{option.label}</strong><small>{option.description}</small></span></label>)}</div>}
+            <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setShowOperatorForm(false); setEditingOperatorId(null); }}>Cancelar</button><button className="primary">{editingOperatorId ? "Salvar alterações" : "Criar usuário"}</button></div>
           </form>
         </div>
       )}

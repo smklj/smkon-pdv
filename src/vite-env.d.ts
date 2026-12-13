@@ -20,12 +20,20 @@ declare global {
   interface Window {
     smkon: {
       authStatus: () => Promise<{setupRequired:boolean}>;
-      authCurrent: () => Promise<{id:string;name:string;role:"admin"|"operator"}|null>;
-      setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
-      login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
+      authCurrent: () => Promise<{id:string;name:string;role:"admin"|"operator";permissions?:string[]|null}|null>;
+      setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator";permissions?:string[]|null}>;
+      login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator";permissions?:string[]|null}>;
       logout: () => Promise<{success:boolean}>;
-      listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string}>>;
-      createOperator: (name:string,pin:string,role:"admin"|"operator") => Promise<unknown>;
+      cloudAuthStatus: () => Promise<{configured:boolean;authenticated:boolean;user:{id:string;email:string|null}|null}>;
+      cloudSignIn: (email:string,password:string) => Promise<{id:string;email:string|null}>;
+      cloudSignUp: (email:string,password:string) => Promise<{id:string;email:string|null;confirmationRequired:boolean}>;
+      cloudBootstrapCompany: (input:{legalName:string;tradeName:string;branchName:string;branchCode:string;terminalName:string}) => Promise<{company_id:string;branch_id:string;terminal_id:string;installation_id:string}>;
+      cloudCreateTerminalInvitation: (input:{companyId:string;branchId:string;role:"manager"|"cashier"|"inventory"|"viewer"}) => Promise<{token:string;expires_at:string}>;
+      cloudAcceptTerminalInvitation: (input:{token:string;terminalName:string}) => Promise<{company_id:string;branch_id:string;terminal_id:string;installation_id:string;role?:string}>;
+      cloudSignOut: () => Promise<{success:boolean}>;
+      listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string;last_login_at:string|null;permissions:string[]|null}>>;
+      createOperator: (name:string,pin:string,role:"admin"|"operator",permissions?:string[]) => Promise<unknown>;
+      updateOperator: (id:string,input:{name:string;role:"admin"|"operator";permissions?:string[]}) => Promise<{id:string;name:string;role:"admin"|"operator";active:number;permissions:string[]|null}>;
       setOperatorActive: (id:string,active:boolean) => Promise<{success:boolean;active:boolean}>;
       changeOperatorPin: (id:string,pin:string) => Promise<{success:boolean}>;
       listProducts: () => Promise<Product[]>;
@@ -87,6 +95,17 @@ declare global {
       listCashMovements: () => Promise<Array<{id:string;movement_type:string;amount:number;reason:string;operator_id?:string|null;operator_name?:string|null;created_at:string}>>;
       cashMovement: (type:string,amount:number,reason:string) => Promise<{success:boolean}>;
       listAuditLogs: (limit?:number) => Promise<AuditLogEntry[]>;
+      getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
+      setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
+      getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
+      runCloudSyncNow: () => Promise<{accepted:number;failed:number;downloaded:number;hasMore?:boolean;skipped?:string}>;
+      listRemoteSyncInbox: () => Promise<Array<{server_event_id:string;entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;client_event_id:string;client_created_at:string;server_received_at:string;received_at:string}>>;
+      getSyncInboxStats: () => Promise<{received:number}>;
+      reconcileRemoteSyncInbox: () => Promise<{compared:number;results:Array<{server_event_id:string;entity_type:string;entity_id:string;outcome:"aligned"|"remote_only"|"divergent"|"delete_review"|"absent"|"unsupported";compared_at:string;history_count:number;local_snapshot_json:string|null;remote_snapshot_json:string;decision:"keep_local"|"accept_remote"|"manual_merge"|null}>}>;
+      decideRemoteSyncConflict: (input:{serverEventId:string;decision:"keep_local"|"accept_remote"|"manual_merge";manualSnapshot?:Record<string,unknown>}) => Promise<{success:boolean;decision:string;appliedSnapshot:Record<string,unknown>|null}>;
+      getSyncContext: () => Promise<{company_id:string|null;branch_id:string|null;terminal_id:string|null;installation_id:string|null;updated_at:string}>;
+      setSyncContext: (context:{companyId:string;branchId:string;terminalId:string;installationId:string}) => Promise<{success:boolean}>;
+      getSyncOutboxStats: () => Promise<{pending:number|null;synced:number|null}>;
       backupDatabase: () => Promise<{canceled:boolean;filePath?:string}>;
       restoreDatabase: () => Promise<{canceled:boolean;safetyCopy?:string}>;
     }

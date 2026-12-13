@@ -4,6 +4,7 @@ import fs from "node:fs";
 import Database from "better-sqlite3";
 import QRCode from "qrcode";
 import { openDatabase } from "./store";
+import { registerCloudAuthHandlers, uploadCloudEvents, downloadCloudEvents } from "./cloud-auth";
 import { buildPixPayload } from "./pix";
 import { buildCashDrawerCommand, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
 import {
@@ -68,7 +69,7 @@ function writePrinterSettings(input:Partial<PrinterSettings>):PrinterSettings {
   return next;
 }
 
-type OperatorSession = { id:string; name:string; role:"admin"|"operator" };
+type OperatorSession = { id:string; name:string; role:"admin"|"operator"; permissions?:string[]|null };
 const sessions = new Map<number,OperatorSession>();
 const loginAttempts = new Map<number,{count:number;blockedUntil:number}>();
 const operatorPermissions:Record<string,Array<"admin"|"operator">> = {
@@ -90,6 +91,19 @@ const operatorPermissions:Record<string,Array<"admin"|"operator">> = {
   "audit:list":["admin"],
   "database:restore":["admin"], "database:backup":["admin"],
 };
+const extraPermissionByChannel:Record<string,string> = {
+  "products:list-all":"products", "products:set-active":"products", "products:save":"products",
+  "suppliers:save":"suppliers",
+  "stock:adjust":"stock", "stock:insights":"stock",
+  "purchases:list":"purchases", "purchases:create":"purchases", "purchases:items":"purchases",
+  "payables:list":"finance", "payables:payments":"finance", "payables:pay":"finance", "finance:overview":"finance",
+  "reports:management":"reports",
+  "fiscal:settings:save":"fiscal", "fiscal:select-certificate":"fiscal", "fiscal:test-certificate":"fiscal", "fiscal:cancel":"fiscal",
+  "printer:settings:save":"settings", "printer:list":"settings", "store:settings:save":"settings", "payments:integrations:save":"settings",
+  "audit:list":"audit", "database:restore":"backup", "database:backup":"backup",
+  "sync:context:get":"cloud", "sync:context:set":"cloud", "sync:outbox:stats":"cloud", "sync:run-now":"cloud",
+  "sync:inbox:list":"cloud", "sync:inbox:stats":"cloud", "sync:inbox:reconcile":"cloud", "sync:inbox:decide":"cloud"
+};
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
   if(event.senderFrame !== event.sender.mainFrame) throw new Error("Origem IPC não autorizada.");
 }
@@ -102,7 +116,11 @@ function protectedHandle(channel:string, listener:(event:Electron.IpcMainInvokeE
     if(!current){sessions.delete(event.sender.id);throw new Error("Operador inativo. Entre novamente com outro usuário.");}
     sessions.set(event.sender.id,current);
     const allowed=operatorPermissions[channel]||["admin"];
-    if(!allowed.includes(current.role)) throw new Error("Seu perfil não tem permissão para esta operação.");
+    const extraPermission=extraPermissionByChannel[channel];
+    const hasExtraPermission=current.role==="operator" && !!extraPermission && Array.isArray(current.permissions) && current.permissions.includes(extraPermission);
+    if(current.role!=="admin" && !allowed.includes(current.role) && !hasExtraPermission) {
+      throw new Error("Seu perfil não tem permissão para esta operação.");
+    }
     return listener(event,...args);
   });
 }
@@ -131,12 +149,59 @@ function createWindow() {
   else mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
 }
 
+
+let cloudSyncInProgress = false;
+async function runCloudSyncOnce(): Promise<{accepted:number;failed:number;downloaded:number;hasMore?:boolean;skipped?:string}> {
+  if (cloudSyncInProgress) return { accepted:0, failed:0, downloaded:0, skipped:"already_running" };
+  cloudSyncInProgress = true;
+  try {
+    const context = db.getSyncContext() as {
+      company_id:string|null; branch_id:string|null; terminal_id:string|null;
+    };
+    if (!context?.company_id || !context.branch_id || !context.terminal_id) {
+      return { accepted:0, failed:0, downloaded:0, skipped:"terminal_not_bound" };
+    }
+
+    // Upload is best-effort; a branch with no pending writes still downloads remote events.
+    const pending = db.listPendingSyncEvents(100,context.company_id,context.branch_id,context.terminal_id) as Array<{
+      id:string;client_event_id:string;company_id:string;branch_id:string;terminal_id:string|null;
+      entity_type:string;entity_id:string;operation:"upsert"|"delete";payload_json:string;created_at:string;
+    }>;
+    const upload = pending.length ? await uploadCloudEvents(pending) : {accepted:[],failed:[]};
+    if (upload.accepted.length) db.markSyncEventsSynced(upload.accepted);
+    for (const failure of upload.failed) db.markSyncEventFailed(failure.id,failure.message);
+
+    const cursor = db.getSyncPullCursor(context.company_id,context.branch_id) as
+      {last_server_received_at:string;last_server_event_id:string}|null;
+    const page = await downloadCloudEvents(context.company_id,context.branch_id,
+      cursor ? {server_received_at:cursor.last_server_received_at,id:cursor.last_server_event_id} : null,200);
+    const persisted = db.persistRemoteSyncPage(context.company_id,context.branch_id,page.events,page.nextCursor);
+    return {
+      accepted:upload.accepted.length,
+      failed:upload.failed.length,
+      downloaded:persisted.inserted,
+      hasMore:page.hasMore
+    };
+  } catch (error) {
+    return { accepted:0, failed:0, downloaded:0, skipped:error instanceof Error ? error.message : "sync_failed" };
+  } finally {
+    cloudSyncInProgress = false;
+  }
+}
+
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   app.on("browser-window-created", (_event, window) => { window.removeMenu(); });
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
   db = openDatabase(databasePath);
   registerHandlers();
+  registerCloudAuthHandlers();
+  ipcMain.handle("sync:run-now", async (event) => { assertMainFrame(event); return runCloudSyncOnce(); });
+  ipcMain.handle("sync:inbox:list", (event) => { assertMainFrame(event); return db.listRemoteSyncInbox(100); });
+  ipcMain.handle("sync:inbox:stats", (event) => { assertMainFrame(event); return db.getSyncInboxStats(); });
+  ipcMain.handle("sync:inbox:reconcile", (event) => { assertMainFrame(event); return db.reconcileRemoteSyncInbox(200); });
+  protectedHandle("sync:inbox:decide", (event,input) => db.decideSyncInboxConflict(input,sessions.get(event.sender.id)!));
+  setInterval(() => { void runCloudSyncOnce(); }, 30_000);
   createWindow();
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
@@ -176,14 +241,28 @@ function registerHandlers() {
   });
   ipcMain.handle("auth:logout", (event) => { assertMainFrame(event); sessions.delete(event.sender.id); return {success:true}; });
   protectedHandle("operators:list",()=>db.listOperators());
-  protectedHandle("operators:create",(_event,name:string,pin:string,role:"admin"|"operator")=>db.createOperator(name,pin,role));
+  protectedHandle("operators:create",(event,name:string,pin:string,role:"admin"|"operator",permissions?:string[])=>db.createOperator(name,pin,role,permissions,sessions.get(event.sender.id)!));
+  protectedHandle("operators:update",(event,id:string,input)=>{
+    const updated=db.updateOperator(id,input,sessions.get(event.sender.id)!);
+    for(const [webId,session] of sessions) {
+      if(session.id!==id) continue;
+      if(webId===event.sender.id) {
+        const refreshed=db.getOperatorSession(id) as OperatorSession|null;
+        if(refreshed) sessions.set(webId,refreshed);
+        else sessions.delete(webId);
+      } else {
+        sessions.delete(webId);
+      }
+    }
+    return updated;
+  });
   protectedHandle("operators:set-active",(event,id:string,active:boolean)=>{
-    const result=db.setOperatorActive(id,active);
+    const result=db.setOperatorActive(id,active,sessions.get(event.sender.id)!);
     if(!active) for(const [webId,session] of sessions) if(session.id===id) sessions.delete(webId);
     return result;
   });
   protectedHandle("operators:change-pin",(event,id:string,pin:string)=>{
-    const result=db.changeOperatorPin(id,pin);
+    const result=db.changeOperatorPin(id,pin,sessions.get(event.sender.id)!);
     for(const [webId,session] of sessions) if(session.id===id && webId!==event.sender.id) sessions.delete(webId);
     return result;
   });
@@ -231,6 +310,9 @@ function registerHandlers() {
     return { configured: true, payload, svg, pixKey: store.pix_key };
   });
   protectedHandle("audit:list", (_event, limit?:number) => db.listAuditLogs(limit));
+  protectedHandle("sync:context:get", () => db.getSyncContext());
+  protectedHandle("sync:context:set", (_event, context) => db.setSyncContext(context));
+  protectedHandle("sync:outbox:stats", () => db.getSyncOutboxStats());
   protectedHandle("printer:settings:get", () => readPrinterSettings());
   protectedHandle("printer:settings:save", (_event, input:Partial<PrinterSettings>) => writePrinterSettings(input));
   protectedHandle("printer:list", async (event) => {

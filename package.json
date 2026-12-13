@@ -2,7 +2,7 @@
   "name": "smkon-pdv",
   "version": "2.8.2",
   "private": true,
-  "description": "SMKON PDV - sistema desktop de ponto de venda para varejo",
+  "description": "SMKON PDV - sistema desktop de ponto de venda offline-first para varejo",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "npm run build:electron && concurrently -k \"vite --host 127.0.0.1\" \"npm:electron:dev\"",
@@ -12,9 +12,11 @@
     "start": "electron .",
     "dist:win": "npm run build && electron-builder --win nsis",
     "typecheck": "tsc -b --pretty",
-    "icons:generate": "python scripts/generate_icon.py"
+    "icons:generate": "python scripts/generate_icon.py",
+    "test": "npm run build:electron && node --test"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.87.1",
     "@types/node-forge": "^1.3.14",
     "@types/qrcode": "^1.5.6",
     "@xmldom/xmldom": "^0.9.12",
@@ -73,5 +75,11 @@
       "shortcutName": "SMKON PDV",
       "createStartMenuShortcut": true
     }
-  }
+  },
+  "keywords": [
+    "pdv",
+    "varejo",
+    "electron",
+    "offline-first"
+  ]
 }
