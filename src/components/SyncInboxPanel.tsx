@@ -44,6 +44,8 @@ export default function SyncInboxPanel() {
   const [error, setError] = useState("");
   const [filter, setFilter] = useState<EventFilter>("all");
   const [query, setQuery] = useState("");
+  const [decisionBusy, setDecisionBusy] = useState("");
+  const [decisionMessage, setDecisionMessage] = useState("");
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -61,6 +63,22 @@ export default function SyncInboxPanel() {
       setLoading(false);
     }
   }, []);
+
+  const decide = useCallback(async (serverEventId: string, decision: "keep_local" | "accept_remote") => {
+    const label = decision === "keep_local" ? "manter o cadastro local" : "aceitar o snapshot remoto";
+    if (!window.confirm(`Confirmar ${label}? Esta decisão será registrada na auditoria e não poderá ser substituída.`)) return;
+    setDecisionBusy(serverEventId);
+    setDecisionMessage("");
+    try {
+      await window.smkon.decideRemoteSyncConflict({ serverEventId, decision });
+      setDecisionMessage("Decisão registrada. A central será atualizada.");
+      await refresh();
+    } catch (cause) {
+      setDecisionMessage(cause instanceof Error ? cause.message : "Não foi possível registrar a decisão.");
+    } finally {
+      setDecisionBusy("");
+    }
+  }, [refresh]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -114,6 +132,7 @@ export default function SyncInboxPanel() {
           </div>
         </div>
         {error && <p className="sync-inbox-error">{error}</p>}
+        {decisionMessage && <p className="sync-inbox-decision-message" role="status">{decisionMessage}</p>}
         {loading ? <p className="sync-inbox-empty">Consultando eventos recebidos...</p> :
           filtered.length === 0 ? <p className="sync-inbox-empty">Nenhum evento corresponde ao filtro selecionado.</p> : (
             <div className="sync-inbox-list">
@@ -137,6 +156,13 @@ export default function SyncInboxPanel() {
                       {analysis?.outcome === "divergent" && <p className="sync-reconcile-note">O registro local e o snapshot recebido possuem valores diferentes. Isso indica divergência, mas não confirma quando ou em qual terminal ela ocorreu.</p>}
                       {analysis?.outcome === "remote_only" && <p className="sync-reconcile-note">Não existe cadastro local com este ID. O evento remoto não foi aplicado.</p>}
                       {analysis?.outcome === "delete_review" && <p className="sync-reconcile-note">Existe um registro local correspondente. A exclusão remota permanece bloqueada para revisão.</p>}
+                      {(analysis?.outcome === "divergent" || analysis?.outcome === "remote_only") && (
+                        <div className="sync-conflict-actions">
+                          <button type="button" className="secondary" disabled={decisionBusy === event.server_event_id} onClick={() => void decide(event.server_event_id, "keep_local")}>Manter local</button>
+                          <button type="button" className="primary" disabled={decisionBusy === event.server_event_id} onClick={() => void decide(event.server_event_id, "accept_remote")}>Aceitar nuvem</button>
+                          {decisionBusy === event.server_event_id && <small>Registrando decisão...</small>}
+                        </div>
+                      )}
                       <details className="sync-event-details">
                         <summary><FileSearch size={13} /> Conferir payload completo</summary>
                         <pre>{event.payload_json}</pre>
