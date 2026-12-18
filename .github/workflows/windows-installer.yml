@@ -3,7 +3,7 @@ name: Build Windows Installers
 on:
   workflow_dispatch:
   push:
-    branches: [fix/dual-windows-installers, feat/pos-ui-cloud-sync-2.8.2]
+    branches: [fix/dual-windows-installers*, feat/pos-ui-cloud-sync-2.8.2]
   pull_request:
     branches: [feat/pos-ui-cloud-sync-2.8.2]
 
