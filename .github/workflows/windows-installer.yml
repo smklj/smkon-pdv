@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -39,6 +39,11 @@ jobs:
 
       - name: Build modern installer (Windows 10/11)
         run: npx electron-builder --win nsis --publish never '-c.win.artifactName=SMKON-Setup-Windows10-11.${ext}' '-c.nsis.include=build/installer.nsh'
+
+      - name: Prepare Visual Studio C++ toolchain for legacy native modules
+        run: |
+          npm install --no-save --package-lock=false node-gyp@10
+          npm config set msvs_version 2022
 
       - name: Build legacy installer (Windows 7/8/8.1)
         run: npx electron-builder --win nsis --publish never '-c.electronVersion=22.3.27' '-c.win.artifactName=SMKON-Setup-Windows7-8-8.1.${ext}' '-c.nsis.include=build/installer-legacy.nsh'
