@@ -1009,7 +1009,6 @@ export default function App() {
             <>
               <label>PIN de acesso<input autoFocus required inputMode="numeric" type="password" maxLength={12} value={authPin} onChange={(e) => setAuthPin(e.target.value.replace(/\D/g, ""))} placeholder="Digite seu PIN" /></label>
               <button className="primary" type="submit">Entrar no sistema</button>
-              <button className="secondary" type="button" onClick={() => { setRecoveryMode(true); setAuthError(""); }}>Esqueci o PIN de administrador</button>
             </>
           )}
           {authError && <div className="auth-error">{authError}</div>}
