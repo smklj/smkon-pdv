@@ -158,16 +158,6 @@ function registerHandlers() {
     sessions.set(event.sender.id,operator);
     return operator;
   });
-  ipcMain.handle("auth:recover-admin", async (event,_name:string,_pin:string,_confirmation:string) => {
-    assertMainFrame(event);
-    if (_confirmation !== "RECUPERAR ADMINISTRADOR") throw new Error("Confirmação de recuperação inválida.");
-    if (!_name?.trim() || !/^\d{6,12}$/.test(_pin || "")) throw new Error("Informe um nome e um PIN de 6 a 12 dígitos.");
-    const backupPath = path.join(app.getPath("userData"), `smkon-pdv-backup-before-admin-recovery-${Date.now()}.sqlite`);
-    await db.backup(backupPath);
-    const operator=db.recoverAdmin(_name,_pin) as OperatorSession;
-    sessions.set(event.sender.id,operator);
-    return {operator,backupPath};
-  });
   ipcMain.handle("auth:login", (event,_pin:string) => {
     assertMainFrame(event);
     const now=Date.now(), attempt=loginAttempts.get(event.sender.id);
