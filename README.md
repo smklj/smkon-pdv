@@ -86,6 +86,9 @@ O instalador será gerado em `release/`.
 ## Banco de dados e primeiro acesso
 O arquivo `smkon-pdv.sqlite` fica no diretório de dados do usuário do Electron. No primeiro início, crie o administrador com nome e PIN. Depois, use a tela **Operadores** para cadastrar os demais acessos. Guarde os PINs com segurança e mantenha backups externos.
 
+## Recuperação de administrador
+Na tela de login, selecione **Esqueci o PIN de administrador**. A recuperação é local, exige confirmação explícita e cria uma cópia de segurança do SQLite antes de redefinir as credenciais do administrador principal. Os dados operacionais não são apagados. Como o procedimento depende do acesso à conta Windows do terminal, proteja a sessão do Windows e use a recuperação somente com autorização do proprietário.
+
 
 ## v1.8.0 — Compras e entrada de mercadorias
 - Registro de compras vinculadas a fornecedores e operadores.
