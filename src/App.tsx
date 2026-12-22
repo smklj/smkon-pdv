@@ -1019,8 +1019,8 @@ export default function App() {
             <>
               <div className="auth-error">Será criado um backup automático antes da troca do PIN. Este procedimento é local: qualquer pessoa com acesso à sua conta do Windows poderá iniciá-lo. Use somente com autorização do proprietário.</div>
               <label>Nome do administrador<input autoFocus required value={recoveryName} onChange={(e) => setRecoveryName(e.target.value)} placeholder="Seu nome" /></label>
-              <label>Novo PIN (6 a 12 dígitos)<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={recoveryPin} onChange={(e) => setRecoveryPin(e.target.value.replace(/\\D/g, ""))} /></label>
-              <label>Confirmar novo PIN<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={recoveryPinConfirm} onChange={(e) => setRecoveryPinConfirm(e.target.value.replace(/\\D/g, ""))} /></label>
+              <label>Novo PIN (6 a 12 dígitos)<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={recoveryPin} onChange={(e) => setRecoveryPin(e.target.value.replace(/\D/g, ""))} /></label>
+              <label>Confirmar novo PIN<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={recoveryPinConfirm} onChange={(e) => setRecoveryPinConfirm(e.target.value.replace(/\D/g, ""))} /></label>
               <label>Digite RECUPERAR ADMINISTRADOR<input required value={recoveryConfirmation} onChange={(e) => setRecoveryConfirmation(e.target.value)} /></label>
               <button className="primary" type="submit">Recuperar administrador</button>
               <button className="secondary" type="button" onClick={() => { setRecoveryMode(false); setAuthError(""); }}>Voltar ao login</button>
@@ -1028,13 +1028,13 @@ export default function App() {
           ) : setupRequired ? (
             <>
               <label>Nome do administrador<input autoFocus required value={setupName} onChange={(e) => setSetupName(e.target.value)} placeholder="Seu nome" /></label>
-              <label>PIN de acesso<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={setupPin} onChange={(e) => setSetupPin(e.target.value.replace(/\\D/g, ""))} placeholder="6 a 12 números" /></label>
-              <label>Confirmar PIN<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={setupPinConfirm} onChange={(e) => setSetupPinConfirm(e.target.value.replace(/\\D/g, ""))} placeholder="Repita o PIN" /></label>
+              <label>PIN de acesso<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={setupPin} onChange={(e) => setSetupPin(e.target.value.replace(/\D/g, ""))} placeholder="6 a 12 números" /></label>
+              <label>Confirmar PIN<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={setupPinConfirm} onChange={(e) => setSetupPinConfirm(e.target.value.replace(/\D/g, ""))} placeholder="Repita o PIN" /></label>
               <button className="primary" type="submit">Criar administrador</button>
             </>
           ) : (
             <>
-              <label>PIN de acesso<input autoFocus required inputMode="numeric" type="password" maxLength={12} value={authPin} onChange={(e) => setAuthPin(e.target.value.replace(/\\D/g, ""))} placeholder="Digite seu PIN" /></label>
+              <label>PIN de acesso<input autoFocus required inputMode="numeric" type="password" maxLength={12} value={authPin} onChange={(e) => setAuthPin(e.target.value.replace(/\D/g, ""))} placeholder="Digite seu PIN" /></label>
               <button className="primary" type="submit">Entrar no sistema</button>
               <button className="secondary" type="button" onClick={() => { setRecoveryMode(true); setAuthError(""); }}>Esqueci o PIN de administrador</button>
             </>
