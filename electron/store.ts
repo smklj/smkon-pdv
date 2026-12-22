@@ -304,6 +304,19 @@ export function openDatabase(filename: string) {
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.initial_admin",JSON.stringify({name:name.trim()}));
       return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
     },
+    recoverAdmin: (name:string,pin:string) => {
+      if (!name?.trim() || !validatePin(pin)) throw new Error("Informe o nome e um PIN numérico de 6 a 12 dígitos.");
+      const existing=db.prepare("SELECT id FROM operators WHERE role='admin' ORDER BY created_at,id LIMIT 1").get() as {id:string}|undefined;
+      if (pinAlreadyUsed(pin,existing?.id)) throw new Error("Este PIN já está em uso por outro operador. Escolha outro.");
+      const salt=randomBytes(16).toString("hex"), id=existing?.id || randomUUID();
+      const tx=db.transaction(() => {
+        if(existing) db.prepare("UPDATE operators SET name=?,pin_hash=?,pin_salt=?,active=1,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(name.trim(),pinDigest(pin,salt),salt,id);
+        else db.prepare("INSERT INTO operators (id,name,pin_hash,pin_salt,role,active) VALUES (?,?,?,?, 'admin',1)").run(id,name.trim(),pinDigest(pin,salt),salt);
+        db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)").run(randomUUID(),"operator",id,"operator.admin_recovered",JSON.stringify({name:name.trim(),method:"local_recovery"}));
+      });
+      tx();
+      return publicOperator(db.prepare("SELECT * FROM operators WHERE id=?").get(id));
+    },
     authenticateOperator: (pin:string) => {
       if (!validatePin(pin)) throw new Error("PIN inválido.");
       const rows=db.prepare("SELECT * FROM operators WHERE active=1").all() as any[];
