@@ -22,7 +22,7 @@ declare global {
       authStatus: () => Promise<{setupRequired:boolean}>;
       authCurrent: () => Promise<{id:string;name:string;role:"admin"|"operator"}|null>;
       setupAdmin: (name:string,pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
-      recoverAdmin: (name:string,pin:string,confirmation:string) => Promise<{operator:{id:string;name:string;role:"admin"|"operator"};backupPath:string}>;
+
       login: (pin:string) => Promise<{id:string;name:string;role:"admin"|"operator"}>;
       logout: () => Promise<{success:boolean}>;
       listOperators: () => Promise<Array<{id:string;name:string;role:"admin"|"operator";active:number;created_at:string}>>;
