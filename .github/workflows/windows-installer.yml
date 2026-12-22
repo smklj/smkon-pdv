@@ -58,6 +58,16 @@ jobs:
       - name: Build modern installer (Windows 10/11)
         run: npx electron-builder --win nsis --publish never '-c.win.artifactName=SMKON-Setup-Windows10-11.${ext}' '-c.nsis.include=build/installer.nsh'
 
+      # Publish the modern installer before attempting the legacy build.
+      # A legacy build failure must not block Windows 10/11 delivery.
+      - name: Upload Windows 10/11 installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMKON-PDV-Windows10-11
+          path: release/SMKON-Setup-Windows10-11.exe
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Prepare Visual Studio C++ toolchain for legacy native modules
         run: |
           npm install --no-save --package-lock=false node-gyp@10
@@ -65,12 +75,10 @@ jobs:
       - name: Build legacy installer (Windows 7/8/8.1)
         run: npx electron-builder --win nsis --publish never '-c.electronVersion=22.3.27' '-c.win.artifactName=SMKON-Setup-Windows7-8-8.1.${ext}' '-c.nsis.include=build/installer-legacy.nsh'
 
-      - name: Upload both installers
+      - name: Upload Windows 7/8/8.1 installer
         uses: actions/upload-artifact@v4
         with:
-          name: SMKON-PDV-Windows-Installers
-          path: |
-            release/SMKON-Setup-Windows10-11.exe
-            release/SMKON-Setup-Windows7-8-8.1.exe
+          name: SMKON-PDV-Windows7-8-8.1
+          path: release/SMKON-Setup-Windows7-8-8.1.exe
           if-no-files-found: error
           retention-days: 14
