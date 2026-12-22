@@ -87,6 +87,7 @@ O instalador será gerado em `release/`.
 O arquivo `smkon-pdv.sqlite` fica no diretório de dados do usuário do Electron. No primeiro início, crie o administrador com nome e PIN. Depois, use a tela **Operadores** para cadastrar os demais acessos. Guarde os PINs com segurança e mantenha backups externos.
 
 
+
 ## v1.8.0 — Compras e entrada de mercadorias
 - Registro de compras vinculadas a fornecedores e operadores.
 - Compra com múltiplos itens, quantidades e custos unitários.

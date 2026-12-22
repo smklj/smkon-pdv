@@ -160,17 +160,17 @@ function registerHandlers() {
   });
   ipcMain.handle("auth:login", (event,_pin:string) => {
     assertMainFrame(event);
-    const now=Date.now(), attempt=loginAttempts.get(event.sender.id);
-    if(attempt && attempt.blockedUntil>now) throw new Error("Muitas tentativas. Aguarde 60 segundos e tente novamente.");
+    const lock=db.authLockout();
+    if(lock.remainingMs>0) throw new Error(`Muitas tentativas. Tente novamente em ${Math.ceil(lock.remainingMs/1000)} segundos.`);
     try {
       const operator=db.authenticateOperator(_pin) as OperatorSession;
       sessions.set(event.sender.id,operator);
       loginAttempts.delete(event.sender.id);
+      db.clearAuthFailures();
       return operator;
     } catch(error) {
-      const next={count:(attempt?.count||0)+1,blockedUntil:0};
-      if(next.count>=5){next.count=0;next.blockedUntil=now+60_000;}
-      loginAttempts.set(event.sender.id,next);
+      const failed=db.recordAuthFailure();
+      if(failed.remainingMs>0) throw new Error("Acesso temporariamente bloqueado por segurança. Aguarde 5 minutos.");
       throw error;
     }
   });

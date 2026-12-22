@@ -71,6 +71,14 @@ export function openDatabase(filename: string) {
       action TEXT NOT NULL, details TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS auth_security_state (
+      id TEXT PRIMARY KEY CHECK(id='global'), failed_attempts INTEGER NOT NULL DEFAULT 0,
+      blocked_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TRIGGER IF NOT EXISTS audit_logs_no_update BEFORE UPDATE ON audit_logs
+    BEGIN SELECT RAISE(ABORT,'Audit logs are append-only.'); END;
+    CREATE TRIGGER IF NOT EXISTS audit_logs_no_delete BEFORE DELETE ON audit_logs
+    BEGIN SELECT RAISE(ABORT,'Audit logs are append-only.'); END;
     CREATE TABLE IF NOT EXISTS customers (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, document TEXT, phone TEXT, email TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -295,6 +303,20 @@ export function openDatabase(filename: string) {
     pragma: (statement:string) => db.pragma(statement),
     backup: (filename:string) => db.backup(filename),
     authStatus: () => ({ setupRequired: (db.prepare("SELECT COUNT(*) AS n FROM operators").get() as {n:number}).n === 0 }),
+    authLockout: () => {
+      const row=db.prepare("SELECT failed_attempts,blocked_until FROM auth_security_state WHERE id='global'").get() as {failed_attempts:number;blocked_until:number}|undefined;
+      return {blockedUntil:row?.blocked_until||0,remainingMs:Math.max(0,(row?.blocked_until||0)-Date.now())};
+    },
+    recordAuthFailure: () => {
+      const now=Date.now();
+      const row=db.prepare("SELECT failed_attempts,blocked_until FROM auth_security_state WHERE id='global'").get() as {failed_attempts:number;blocked_until:number}|undefined;
+      if(row?.blocked_until && row.blocked_until>now) return {blockedUntil:row.blocked_until,remainingMs:row.blocked_until-now};
+      const count=(row?.failed_attempts||0)+1, blockedUntil=count>=5?now+300_000:0;
+      db.prepare("INSERT INTO auth_security_state(id,failed_attempts,blocked_until,updated_at) VALUES('global',?,?,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET failed_attempts=excluded.failed_attempts,blocked_until=excluded.blocked_until,updated_at=CURRENT_TIMESTAMP").run(blockedUntil?0:count,blockedUntil);
+      db.prepare("INSERT INTO audit_logs(id,entity_type,entity_id,action,details) VALUES(?,?,?,?,?)").run(randomUUID(),"security","global","auth.login_failed",JSON.stringify({failedAttempts:count,blocked:!!blockedUntil}));
+      return {blockedUntil,remainingMs:Math.max(0,blockedUntil-now)};
+    },
+    clearAuthFailures: () => { db.prepare("DELETE FROM auth_security_state WHERE id='global'").run(); },
     createFirstAdmin: (name:string,pin:string) => {
       if ((db.prepare("SELECT COUNT(*) AS n FROM operators").get() as {n:number}).n !== 0) throw new Error("A configuração inicial já foi concluída.");
       if (!name?.trim() || !validatePin(pin)) throw new Error("Informe o nome e um PIN numérico de 6 a 12 dígitos.");
