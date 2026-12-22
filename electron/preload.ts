@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld("smkon", {
   authStatus: () => ipcRenderer.invoke("auth:status"),
   authCurrent: () => ipcRenderer.invoke("auth:current"),
   setupAdmin: (name:string,pin:string) => ipcRenderer.invoke("auth:setup-admin",name,pin),
+  recoverAdmin: (name:string,pin:string,confirmation:string) => ipcRenderer.invoke("auth:recover-admin",name,pin,confirmation),
   login: (pin:string) => ipcRenderer.invoke("auth:login",pin),
   logout: () => ipcRenderer.invoke("auth:logout"),
   listOperators: () => ipcRenderer.invoke("operators:list"),
