@@ -73,11 +73,6 @@ export default function App() {
   const [page, setPage] = useState("Visão geral");
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [recoveryMode, setRecoveryMode] = useState(false);
-  const [recoveryName, setRecoveryName] = useState("");
-  const [recoveryPin, setRecoveryPin] = useState("");
-  const [recoveryPinConfirm, setRecoveryPinConfirm] = useState("");
-  const [recoveryConfirmation, setRecoveryConfirmation] = useState("");
   const [authUser, setAuthUser] = useState<{ id: string; name: string; role: "admin" | "operator" } | null>(null);
   const [authPin, setAuthPin] = useState("");
   const [setupName, setSetupName] = useState("");
@@ -456,18 +451,6 @@ export default function App() {
     e.preventDefault(); setAuthError("");
     try { const user = await window.smkon.login(authPin); setAuthUser(user); setAuthPin(""); setPage("Visão geral"); }
     catch (error) { setAuthError(error instanceof Error ? error.message : "Não foi possível entrar."); }
-  }
-
-  async function submitAdminRecovery(e: FormEvent) {
-    e.preventDefault(); setAuthError("");
-    if (recoveryPin !== recoveryPinConfirm) { setAuthError("Os PINs não coincidem."); return; }
-    if (recoveryConfirmation !== "RECUPERAR ADMINISTRADOR") { setAuthError("Digite exatamente: RECUPERAR ADMINISTRADOR."); return; }
-    try {
-      const result = await window.smkon.recoverAdmin(recoveryName,recoveryPin,recoveryConfirmation);
-      setAuthUser(result.operator); setRecoveryMode(false);
-      setRecoveryName(""); setRecoveryPin(""); setRecoveryPinConfirm(""); setRecoveryConfirmation("");
-      setNotice("Acesso administrativo recuperado. Backup de segurança criado antes da alteração.");
-    } catch (error) { setAuthError(error instanceof Error ? error.message : "Não foi possível recuperar o administrador."); }
   }
 
   async function submitFirstAdmin(e: FormEvent) {
@@ -1011,21 +994,11 @@ export default function App() {
   if (!authUser) {
     return (
       <div className="auth-screen">
-        <form className="auth-card" onSubmit={recoveryMode ? submitAdminRecovery : setupRequired ? submitFirstAdmin : submitLogin}>
+        <form className="auth-card" onSubmit={setupRequired ? submitFirstAdmin : submitLogin}>
           <BrandLogo className="auth-logo" />
           <h1>SMKON PDV</h1>
-          <p>{recoveryMode ? "Recupere o acesso administrativo deste computador." : setupRequired ? "Configure o administrador principal para proteger este terminal." : "Entre com seu PIN de operador para acessar o caixa."}</p>
-          {recoveryMode ? (
-            <>
-              <div className="auth-error">Será criado um backup automático antes da troca do PIN. Este procedimento é local: qualquer pessoa com acesso à sua conta do Windows poderá iniciá-lo. Use somente com autorização do proprietário.</div>
-              <label>Nome do administrador<input autoFocus required value={recoveryName} onChange={(e) => setRecoveryName(e.target.value)} placeholder="Seu nome" /></label>
-              <label>Novo PIN (6 a 12 dígitos)<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={recoveryPin} onChange={(e) => setRecoveryPin(e.target.value.replace(/\D/g, ""))} /></label>
-              <label>Confirmar novo PIN<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={recoveryPinConfirm} onChange={(e) => setRecoveryPinConfirm(e.target.value.replace(/\D/g, ""))} /></label>
-              <label>Digite RECUPERAR ADMINISTRADOR<input required value={recoveryConfirmation} onChange={(e) => setRecoveryConfirmation(e.target.value)} /></label>
-              <button className="primary" type="submit">Recuperar administrador</button>
-              <button className="secondary" type="button" onClick={() => { setRecoveryMode(false); setAuthError(""); }}>Voltar ao login</button>
-            </>
-          ) : setupRequired ? (
+          <p>{setupRequired ? "Configure o administrador principal para proteger este terminal." : "Entre com seu PIN de operador para acessar o caixa."}</p>
+          {setupRequired ? (
             <>
               <label>Nome do administrador<input autoFocus required value={setupName} onChange={(e) => setSetupName(e.target.value)} placeholder="Seu nome" /></label>
               <label>PIN de acesso<input required inputMode="numeric" type="password" minLength={6} maxLength={12} value={setupPin} onChange={(e) => setSetupPin(e.target.value.replace(/\D/g, ""))} placeholder="6 a 12 números" /></label>
