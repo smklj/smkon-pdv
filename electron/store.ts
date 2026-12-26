@@ -25,6 +25,7 @@ type SaleInput = {
   notes?: string;
   total: number;
   supervisorPin?: string;
+  idempotencyKey?: string;
 };
 type StoreSettingsInput = {
   store_name: string;
@@ -275,10 +276,12 @@ export function openDatabase(filename: string) {
     ["operator_id","TEXT"],["operator_name","TEXT"],["cash_session_id","TEXT"],
     ["customer_id","TEXT"],["customer_name","TEXT"],["subtotal","REAL"],
     ["discount_amount","REAL NOT NULL DEFAULT 0"],["cash_received","REAL"],
-    ["change_amount","REAL NOT NULL DEFAULT 0"],["notes","TEXT"]
+    ["change_amount","REAL NOT NULL DEFAULT 0"],["notes","TEXT"],
+    ["idempotency_key","TEXT"]
   ] as const) {
     if (!saleColumns.some(column => column.name === name)) db.exec(`ALTER TABLE sales ADD COLUMN ${name} ${definition}`);
   }
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_idempotency_key ON sales(idempotency_key) WHERE idempotency_key IS NOT NULL");
   const cashSessionColumns = db.prepare("PRAGMA table_info(cash_sessions)").all() as Array<{ name:string }>;
   for (const [name, definition] of [["opened_by","TEXT"],["opened_by_name","TEXT"],["closed_by","TEXT"],["closed_by_name","TEXT"],["expected_amount","REAL"],["difference","REAL"]] as const) {
     if (!cashSessionColumns.some(column => column.name === name)) db.exec(`ALTER TABLE cash_sessions ADD COLUMN ${name} ${definition}`);
@@ -765,67 +768,102 @@ export function openDatabase(filename: string) {
       return { sale, items, payments };
     },
     createSale: (sale: SaleInput, operator:OperatorIdentity) => {
+      const toCents = (val: number) => Math.round(Number(val) * 100);
+      const fromCents = (cents: number) => Math.round(cents) / 100;
+      const cleanIdempotencyKey = typeof sale.idempotencyKey === "string"
+        ? sale.idempotencyKey.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 80) || null
+        : null;
+      if (cleanIdempotencyKey) {
+        const existingSale = db.prepare("SELECT id, number, total, change_amount FROM sales WHERE idempotency_key=?").get(cleanIdempotencyKey) as { id: string; number: number; total: number; change_amount: number } | undefined;
+        if (existingSale) {
+          return {
+            id: existingSale.id,
+            number: existingSale.number,
+            total: existingSale.total,
+            changeAmount: existingSale.change_amount ?? 0
+          };
+        }
+      }
       if (!sale.items?.length) throw new Error("Adicione pelo menos um produto.");
       const allowedMethods = ["Dinheiro", "PIX", "Débito", "Crédito"];
       const payments = sale.payments?.length ? sale.payments : [{ method: sale.paymentMethod || "", amount: sale.total }];
       const saleDiscountRaw = Number(sale.discountAmount ?? 0);
       if (!Number.isFinite(saleDiscountRaw) || saleDiscountRaw < 0) throw new Error("Desconto da venda inválido.");
-      const saleDiscount = Math.round(saleDiscountRaw * 100) / 100;
-      const paymentTotal = Math.round(payments.reduce((sum, p) => sum + p.amount, 0) * 100) / 100;
-      if (Math.abs(paymentTotal - sale.total) > 0.02) throw new Error("A soma dos pagamentos não confere com o total da venda.");
-      if (sale.total > 0 && (!payments.length || payments.some(p => !allowedMethods.includes(p.method) || !Number.isFinite(p.amount) || p.amount <= 0))) {
+      const saleDiscountCents = toCents(saleDiscountRaw);
+      const saleDiscount = fromCents(saleDiscountCents);
+      const expectedSaleTotalCents = toCents(sale.total);
+      const paymentTotalCents = payments.reduce((sum, p) => sum + toCents(p.amount), 0);
+      if (Math.abs(paymentTotalCents - expectedSaleTotalCents) > 2) throw new Error("A soma dos pagamentos não confere com o total da venda.");
+      if (expectedSaleTotalCents > 0 && (!payments.length || payments.some(p => !allowedMethods.includes(p.method) || !Number.isFinite(p.amount) || toCents(p.amount) <= 0))) {
         throw new Error("Informe formas de pagamento e valores válidos.");
       }
-      const cashPaymentAmount = Math.round(payments.filter(p => p.method === "Dinheiro").reduce((sum, p) => sum + p.amount, 0) * 100) / 100;
-      const cashReceived = sale.cashReceived !== undefined && sale.cashReceived !== null ? Math.round(Number(sale.cashReceived) * 100) / 100 : null;
-      if (cashReceived !== null) {
-        if (!Number.isFinite(cashReceived) || cashReceived < 0) throw new Error("Valor recebido em dinheiro inválido.");
-        if (cashPaymentAmount > 0 && cashReceived < cashPaymentAmount - 0.001) {
+      const cashPaymentCents = payments.filter(p => p.method === "Dinheiro").reduce((sum, p) => sum + toCents(p.amount), 0);
+      const cashReceivedCents = sale.cashReceived !== undefined && sale.cashReceived !== null ? toCents(Number(sale.cashReceived)) : null;
+      const cashReceived = cashReceivedCents !== null ? fromCents(cashReceivedCents) : null;
+      if (cashReceivedCents !== null) {
+        if (!Number.isFinite(Number(sale.cashReceived)) || cashReceivedCents < 0) throw new Error("Valor recebido em dinheiro inválido.");
+        if (cashPaymentCents > 0 && cashReceivedCents < cashPaymentCents) {
           throw new Error("Valor recebido em dinheiro é menor que o pagamento em dinheiro.");
         }
       }
-      const changeAmount = cashReceived !== null && cashPaymentAmount > 0 ? Math.round(Math.max(0, cashReceived - cashPaymentAmount) * 100) / 100 : 0;
+      const changeAmount = cashReceivedCents !== null && cashPaymentCents > 0 ? fromCents(Math.max(0, cashReceivedCents - cashPaymentCents)) : 0;
+      const cleanNotes = sale.notes ? sale.notes.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 280) || null : null;
       const id = randomUUID();
       const tx = db.transaction(() => {
+        if (cleanIdempotencyKey) {
+          const existingInTx = db.prepare("SELECT id, number, total, change_amount FROM sales WHERE idempotency_key=?").get(cleanIdempotencyKey) as { id: string; number: number; total: number; change_amount: number } | undefined;
+          if (existingInTx) {
+            return {
+              id: existingInTx.id,
+              number: existingInTx.number,
+              total: existingInTx.total,
+              changeAmount: existingInTx.change_amount ?? 0
+            };
+          }
+        }
         let customer: {id:string;name:string}|undefined;
         if (sale.customerId?.trim()) {
           customer = db.prepare("SELECT id,name FROM customers WHERE id=?").get(sale.customerId.trim()) as {id:string;name:string}|undefined;
           if (!customer) throw new Error("Cliente selecionado não encontrado.");
         }
         const number = (db.prepare("SELECT COALESCE(MAX(number),0)+1 AS n FROM sales").get() as {n:number}).n;
-        let itemsSubtotal = 0;
+        let itemsSubtotalCents = 0;
+        let totalItemDiscountsCents = 0;
         const normalizedItems: Array<{productId:string;quantity:number;effectiveUnitPrice:number;lineTotal:number;unitCost:number;clampedDiscount:number;originalPrice:number}> = [];
         for (const item of sale.items) {
           const product = db.prepare("SELECT * FROM products WHERE id=? AND active=1").get(item.productId) as any;
           if (!product) throw new Error("Produto não encontrado.");
           if (!Number.isFinite(item.quantity) || item.quantity <= 0) throw new Error("Quantidade inválida.");
           if (product.stock < item.quantity) throw new Error(`Estoque insuficiente: ${product.name}.`);
-          const grossLine = Math.round(item.quantity * product.price * 100) / 100;
-          const itemDiscount = Math.round(Number(item.discountAmount ?? 0) * 100) / 100;
-          if (!Number.isFinite(itemDiscount) || itemDiscount < 0 || itemDiscount > grossLine + 0.001) {
+          const unitPriceCents = toCents(Number(product.price));
+          const grossLineCents = Math.round(item.quantity * unitPriceCents);
+          const itemDiscountCents = toCents(Number(item.discountAmount ?? 0));
+          if (!Number.isFinite(Number(item.discountAmount ?? 0)) || itemDiscountCents < 0 || itemDiscountCents > grossLineCents + 1) {
             throw new Error(`Desconto inválido para o item ${product.name}.`);
           }
-          const clampedDiscount = Math.min(grossLine, itemDiscount);
-          const lineTotal = Math.round((grossLine - clampedDiscount) * 100) / 100;
+          const clampedDiscountCents = Math.min(grossLineCents, itemDiscountCents);
+          const lineTotalCents = Math.max(0, grossLineCents - clampedDiscountCents);
+          const lineTotal = fromCents(lineTotalCents);
           const effectiveUnitPrice = Math.round((lineTotal / item.quantity) * 10000) / 10000;
-          itemsSubtotal += lineTotal;
+          itemsSubtotalCents += lineTotalCents;
+          totalItemDiscountsCents += clampedDiscountCents;
           normalizedItems.push({
             productId: product.id,
             quantity: item.quantity,
             effectiveUnitPrice,
             lineTotal,
             unitCost: Number(product.cost) || 0,
-            clampedDiscount,
+            clampedDiscount: fromCents(clampedDiscountCents),
             originalPrice: Number(product.price)
           });
         }
-        itemsSubtotal = Math.round(itemsSubtotal * 100) / 100;
-        if (saleDiscount > itemsSubtotal + 0.001) throw new Error("O desconto geral não pode ser maior que o subtotal dos itens.");
-        const totalDiscounts = saleDiscount + normalizedItems.reduce((s, i) => s + i.clampedDiscount, 0);
-        const grossTotal = itemsSubtotal + normalizedItems.reduce((s, i) => s + i.clampedDiscount, 0);
-        if (totalDiscounts > 0 && operator.role !== "admin") {
+        const itemsSubtotal = fromCents(itemsSubtotalCents);
+        if (saleDiscountCents > itemsSubtotalCents) throw new Error("O desconto geral não pode ser maior que o subtotal dos itens.");
+        const totalDiscountsCents = saleDiscountCents + totalItemDiscountsCents;
+        const grossTotalCents = itemsSubtotalCents + totalItemDiscountsCents;
+        if (totalDiscountsCents > 0 && operator.role !== "admin") {
           const perms = getOperatorEffectivePermissions(db, operator);
-          const discPct = grossTotal > 0 ? (totalDiscounts / grossTotal) * 100 : 0;
+          const discPct = grossTotalCents > 0 ? (totalDiscountsCents / grossTotalCents) * 100 : 0;
           if (discPct > perms.max_discount_percent + 0.01) {
             const sup = sale.supervisorPin ? verifySupervisorPin(sale.supervisorPin) : null;
             if (!sup) {
@@ -834,16 +872,17 @@ export function openDatabase(filename: string) {
             }
           }
         }
-        const total = Math.round(Math.max(0, itemsSubtotal - saleDiscount) * 100) / 100;
-        if (Math.abs(total - sale.total) > 0.02) throw new Error("O total da venda não confere.");
-        const paymentLabel = total === 0
+        const totalCents = Math.max(0, itemsSubtotalCents - saleDiscountCents);
+        const total = fromCents(totalCents);
+        if (Math.abs(totalCents - expectedSaleTotalCents) > 2) throw new Error("O total da venda não confere.");
+        const paymentLabel = totalCents === 0
           ? "Desconto integral"
           : payments.map(p => p.method).filter((method, index, all) => all.indexOf(method) === index).join(" + ");
         const activeCash = db.prepare("SELECT id FROM cash_sessions WHERE status='open' ORDER BY opened_at DESC LIMIT 1").get() as {id:string}|undefined;
         if (!activeCash) throw new Error("Abra o caixa antes de registrar vendas.");
-        db.prepare(`INSERT INTO sales (id,number,total,subtotal,discount_amount,payment_method,operator_id,operator_name,cash_session_id,customer_id,customer_name,cash_received,change_amount,notes)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-          .run(id, number, total, itemsSubtotal, saleDiscount, paymentLabel, operator.id, operator.name, activeCash.id, customer?.id ?? null, customer?.name ?? null, cashReceived, changeAmount, sale.notes?.trim() || null);
+        db.prepare(`INSERT INTO sales (id,number,total,subtotal,discount_amount,payment_method,operator_id,operator_name,cash_session_id,customer_id,customer_name,cash_received,change_amount,notes,idempotency_key)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(id, number, total, itemsSubtotal, saleDiscount, paymentLabel, operator.id, operator.name, activeCash.id, customer?.id ?? null, customer?.name ?? null, cashReceived, changeAmount, cleanNotes, cleanIdempotencyKey);
         const updateStock = db.prepare("UPDATE products SET stock=stock-? WHERE id=?");
         const insertSaleItem = db.prepare("INSERT INTO sale_items (id,sale_id,product_id,quantity,unit_price,line_total,unit_cost,discount_amount,original_unit_price) VALUES (?,?,?,?,?,?,?,?,?)");
         for (const item of normalizedItems) {

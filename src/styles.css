@@ -42,14 +42,15 @@
 html, body, #root { height: 100%; }
 body {
   margin: 0;
-  min-width: 1120px;
   background: var(--bg);
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
 }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
-.tnum, strong, b, td.right, .stat-card > b, .total-line b, .pix-amount, .change-callout strong {
+.tnum, strong, b, td.right, .stat-card > b, .total-line b, .pix-amount, .change-callout strong,
+.product-card strong, .product-card small, .cart-row-right strong, .cart-row-right .strike,
+.qty b, .change-line b, .discount-preview, .quick-bills button {
   font-variant-numeric: tabular-nums;
 }
 
@@ -73,14 +74,18 @@ button { cursor: pointer; }
   top: 0;
   height: 100vh;
 }
-.brand { display: flex; align-items: center; gap: 12px; padding: 0 8px 18px; }
+.brand { display: flex; align-items: center; gap: 11px; padding: 2px 8px 18px; }
 .brand-logo {
   display: block;
-  width: 44px;
-  height: 44px;
-  object-fit: contain;
+  width: 36px;
+  height: 36px;
+  color: #b8964a;
   flex-shrink: 0;
-  border-radius: 10px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
 }
 .brand b {
   display: block;
@@ -484,13 +489,14 @@ tbody tr:hover { background: #f8fafd; }
 .shortcut-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  align-items: center;
+  gap: 10px 14px;
   margin-bottom: 12px;
   font-size: 11.5px;
   color: var(--muted);
 }
 .shortcut-bar span { display: inline-flex; align-items: center; gap: 5px; }
-.shortcut-bar kbd {
+.shortcut-bar kbd, .shortcut-row kbd {
   background: var(--surface);
   border: 1px solid var(--line-strong);
   border-bottom-width: 2px;
@@ -499,6 +505,24 @@ tbody tr:hover { background: #f8fafd; }
   font: 700 10.5px ui-monospace, SFMono-Regular, Consolas, monospace;
   color: var(--brand);
 }
+.shortcut-help-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-weight: 650;
+  transition: background 0.1s, color 0.1s, border-color 0.1s;
+}
+.shortcut-help-btn:hover { background: var(--brand-soft); color: var(--brand); border-color: var(--line-strong); }
+.shortcuts-modal-groups { display: grid; gap: 14px; }
+.shortcuts-group h4 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); }
+.shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid #eef2f6; font-size: 13px; color: var(--ink); }
+.shortcut-row:last-child { border-bottom: 0; }
 .category-pills { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
 .cat-pill {
   border: 1px solid var(--line-strong);
@@ -743,18 +767,18 @@ tbody tr:hover { background: #f8fafd; }
   gap: 16px;
   box-shadow: 0 24px 80px rgba(24, 46, 73, 0.12);
 }
-.auth-symbol-wrap {
-  width: 68px;
-  height: 68px;
-  border-radius: 18px;
-  background: #0f172a;
-  padding: 10px;
-  margin: 0 auto 4px;
-  display: grid;
-  place-items: center;
-  box-shadow: 0 12px 26px rgba(15, 23, 42, 0.16);
+.auth-symbol {
+  width: 56px;
+  height: 56px;
+  color: #b8964a;
+  margin: 0 auto 2px;
+  display: block;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
 }
-.auth-symbol { width: 100%; height: 100%; object-fit: contain; display: block; }
 .auth-card h1 { font: 800 22px Manrope, sans-serif; margin: 0; letter-spacing: 0.4px; color: var(--brand); text-align: center; }
 .auth-card p { font-size: 13.5px; color: var(--muted); line-height: 1.55; margin: -6px 0 4px; text-align: center; }
 .auth-card label { display: flex; flex-direction: column; gap: 7px; color: var(--ink-2); font-size: 12.5px; font-weight: 650; }
@@ -894,13 +918,21 @@ tbody tr:hover { background: #f8fafd; }
 }
 
 @media (max-width: 1280px) {
-  .sidebar { width: 228px; }
+  .sidebar { width: 224px; }
   .content { padding: 20px 22px 32px; }
   .pos-layout { grid-template-columns: minmax(0, 1fr) 375px; padding: 16px 20px; }
   .stats { gap: 11px; }
 }
+@media (max-width: 1024px) {
+  .sidebar { width: 200px; padding: 16px 10px 12px; }
+  .topbar { padding: 0 18px; }
+  .pos-layout { grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; padding: 14px 16px; }
+  .stats { grid-template-columns: repeat(2, 1fr); }
+}
 @media (max-width: 960px) {
   .dashboard-grid, .report-grid, .printer-settings-body { grid-template-columns: 1fr; }
+  .pos-layout { grid-template-columns: 1fr; height: auto; }
+  .cart-panel { max-height: 75vh; }
 }
 
 /* === Label Designer & Smart Stock Automation Module === */

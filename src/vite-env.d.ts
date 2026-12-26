@@ -53,7 +53,7 @@ declare global {
       adjustStock: (productId:string,movementType:string,quantity:number,reason:string) => Promise<{success:boolean;stock:number}>;
       listSales: () => Promise<Sale[]>;
       paymentTotals: () => Promise<Array<{method:string;total:number}>>;
-      createSale: (sale: {items: Array<{productId:string;quantity:number;unitPrice:number;discountAmount?:number}>;paymentMethod?:string;payments?:Array<{method:string;amount:number;cardBrand?:string;installments?:number;nsu?:string;externalId?:string;provider?:string}>;customerId?:string;discountAmount?:number;cashReceived?:number;notes?:string;total:number;supervisorPin?:string}) => Promise<{id:string;number:number;total:number;changeAmount?:number}>;
+      createSale: (sale: {items: Array<{productId:string;quantity:number;unitPrice:number;discountAmount?:number}>;paymentMethod?:string;payments?:Array<{method:string;amount:number;cardBrand?:string;installments?:number;nsu?:string;externalId?:string;provider?:string}>;customerId?:string;discountAmount?:number;cashReceived?:number;notes?:string;total:number;supervisorPin?:string;idempotencyKey?:string}) => Promise<{id:string;number:number;total:number;changeAmount?:number}>;
       cancelSale: (saleId:string, reason:string, supervisorPin?:string) => Promise<{success:boolean;saleNumber:number}>;
       listSaleItems: (saleId:string) => Promise<SaleItem[]>;
       getSaleDetails: (saleId:string) => Promise<{sale:Sale;items:SaleItem[];payments:SalePayment[]}>;

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Activity, AlertTriangle, RefreshCw, Barcode, Boxes, ChartNoAxesCombined,
@@ -6,7 +6,7 @@ import {
   Plus, Search, Settings, ShoppingCart, Store, Wallet, X, Check, LogOut,
   Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2,
   Cloud, CloudOff, Users, ArrowRight, Bell, Bot, DollarSign, RotateCcw,
-  ShieldAlert, Sparkles, ClipboardCheck
+  ShieldAlert, Sparkles, ClipboardCheck, Keyboard, Volume2, VolumeX
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
 import type {
@@ -21,6 +21,18 @@ import {
   StockAdjustModal, SupplierModal, dateTime, money
 } from "./components/PosModals";
 import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigViews";
+import { BrandMark } from "./components/BrandMark";
+import { ShortcutsHelpModal } from "./components/pos/ShortcutsHelpModal";
+import { CARD_BRANDS, PAYMENT_METHODS, POS_SOUND_KEY } from "./constants/pos";
+import {
+  calcCartTotals, calcCashChange, calcLineGrossCents, calcLineNetCents,
+  calcQuickCashBills, calcSplitPayments, fromCents, normalizeQty, toCents,
+  type CartItem
+} from "./utils/money";
+import { generateIdempotencyKey, sanitizeBarcode, sanitizeSearchQuery } from "./utils/sanitize";
+import { useDebouncedValue } from "./hooks/useDebouncedValue";
+import { playScanBeep, useBarcodeScanner } from "./hooks/useBarcodeScanner";
+import { clearCartSnapshot, useCartAutoPersistence } from "./hooks/usePersistedCart";
 import type { LabelSubTab } from "./labels/LabelModuleView";
 
 // Code splitting: secondary modules load on demand so POS startup stays fast
@@ -35,13 +47,7 @@ const AuditAndApprovalsView = lazy(() => import("./platform/PlatformModules").th
 const CommissionsAndUnitsView = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.CommissionsAndUnitsView })));
 const SmartAssistantDrawer = lazy(() => import("./platform/PlatformModules").then((m) => ({ default: m.SmartAssistantDrawer })));
 
-type BrandProps = { className?: string };
-
-function BrandMark({ className = "" }: BrandProps) {
-  return <img className={className} src="./branding/simbolo.webp" alt="Símbolo SMKON" />;
-}
-
-type CartItem = { product: Product; quantity: number; discountAmount: number };
+// BrandMark & CartItem moved to dedicated modules (src/components/BrandMark.tsx & src/utils/money.ts)
 
 function BarcodeGraphic({ value }: { value: string }) {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -145,9 +151,16 @@ export default function App() {
   const [cashReceivedInput, setCashReceivedInput] = useState("");
   const [heldSales, setHeldSales] = useState<HeldSale[]>([]);
   const [editingCartItemId, setEditingCartItemId] = useState<string | null>(null);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [scannerSound, setScannerSound] = useState<boolean>(() => {
+    try { return window.localStorage.getItem(POS_SOUND_KEY) !== "off"; } catch { return true; }
+  });
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const discountInputRef = useRef<HTMLInputElement | null>(null);
+  const checkoutInFlightRef = useRef(false);
+  const idempotencyKeyRef = useRef<string>(generateIdempotencyKey());
+  const debouncedSearch = useDebouncedValue(search, 110);
 
   // Modals & UI feedback
   const [notice, setNotice] = useState("");
@@ -292,72 +305,120 @@ export default function App() {
   }, [products]);
 
   const filteredPosProducts = useMemo(() => {
-    const term = search.trim().toLowerCase();
+    const term = debouncedSearch.trim().toLowerCase();
     return products.filter((p) => {
       const catOk = posCategory === "Todas" || (p.category || "Geral") === posCategory;
       if (!catOk) return false;
       if (!term) return true;
       return `${p.name} ${p.sku} ${p.barcode || ""} ${p.size || ""} ${p.color || ""}`.toLowerCase().includes(term);
     });
-  }, [products, search, posCategory]);
+  }, [products, debouncedSearch, posCategory]);
 
-  const itemsSubtotal = useMemo(() => {
-    return Math.round(cart.reduce((sum, item) => {
-      const gross = Math.round(item.product.price * item.quantity * 100) / 100;
-      return sum + Math.max(0, gross - item.discountAmount);
-    }, 0) * 100) / 100;
-  }, [cart]);
+  const {
+    cartDiscountAmount,
+    cartTotalCents,
+    cartTotal,
+    cartCount
+  } = useMemo(() => calcCartTotals(cart, saleDiscountType, saleDiscountInput), [cart, saleDiscountType, saleDiscountInput]);
 
-  const cartDiscountAmount = useMemo(() => {
-    const raw = Number(saleDiscountInput.replace(",", ".")) || 0;
-    if (raw <= 0 || itemsSubtotal <= 0) return 0;
-    const disc = saleDiscountType === "percent" ? (itemsSubtotal * Math.min(100, raw)) / 100 : raw;
-    return Math.min(itemsSubtotal, Math.round(disc * 100) / 100);
-  }, [saleDiscountInput, saleDiscountType, itemsSubtotal]);
+  const splitSummary = useMemo(
+    () => calcSplitPayments(cartTotalCents, splitEnabled, payment, secondPayment, firstAmount),
+    [cartTotalCents, splitEnabled, payment, secondPayment, firstAmount]
+  );
 
-  const cartTotal = Math.round(Math.max(0, itemsSubtotal - cartDiscountAmount) * 100) / 100;
-  const cartCount = cart.reduce((sum, i) => sum + i.quantity, 0);
+  const cashPaymentPortionCents = splitSummary.cashPortionCents;
+  const cashPaymentPortion = splitSummary.cashPortion;
+  const pixPaymentPortion = splitSummary.pixPortion;
 
-  const cashPaymentPortion = useMemo(() => {
-    if (cartTotal <= 0) return 0;
-    if (!splitEnabled) return payment === "Dinheiro" ? cartTotal : 0;
-    const firstVal = Math.round((Number(firstAmount.replace(",", ".")) || 0) * 100) / 100;
-    const secondVal = Math.round(Math.max(0, cartTotal - firstVal) * 100) / 100;
-    return (payment === "Dinheiro" ? firstVal : 0) + (secondPayment === "Dinheiro" ? secondVal : 0);
-  }, [cartTotal, splitEnabled, payment, secondPayment, firstAmount]);
-
-  const pixPaymentPortion = useMemo(() => {
-    if (cartTotal <= 0) return 0;
-    if (!splitEnabled) return payment === "PIX" ? cartTotal : 0;
-    const firstVal = Math.round((Number(firstAmount.replace(",", ".")) || 0) * 100) / 100;
-    const secondVal = Math.round(Math.max(0, cartTotal - firstVal) * 100) / 100;
-    return (payment === "PIX" ? firstVal : 0) + (secondPayment === "PIX" ? secondVal : 0);
-  }, [cartTotal, splitEnabled, payment, secondPayment, firstAmount]);
-
-  const parsedCashReceived = cashReceivedInput.trim() === "" ? null : Number(cashReceivedInput.replace(",", "."));
-  const cashChangePreview = cashPaymentPortion > 0 && parsedCashReceived !== null && Number.isFinite(parsedCashReceived)
-    ? Math.round(Math.max(0, parsedCashReceived - cashPaymentPortion) * 100) / 100
-    : 0;
-  const cashInsufficient = cashPaymentPortion > 0 && parsedCashReceived !== null && (!Number.isFinite(parsedCashReceived) || parsedCashReceived < cashPaymentPortion - 0.001);
+  const cashChangeState = useMemo(
+    () => calcCashChange(cashPaymentPortionCents, cashReceivedInput),
+    [cashPaymentPortionCents, cashReceivedInput]
+  );
+  const parsedCashReceived = cashChangeState.receivedAmount;
+  const cashChangePreview = cashChangeState.changeAmount;
+  const cashInsufficient = cashChangeState.insufficient;
 
   const anyModalOpen = !!(
     showProduct || labelProduct || showCash || showOperatorForm || pinResetTarget ||
     paymentTarget || showPurchaseForm || customerModal.open || supplierModal.open ||
     stockAdjustTarget || showCashMovementModal || cancelSaleTarget || saleDetailData ||
     purchaseDetailData || payableHistoryData || showHoldPrompt || showHeldList ||
-    pixQrModal || pointOrderModal || saleSuccessModal || auditLogsModal
+    pixQrModal || pointOrderModal || saleSuccessModal || auditLogsModal || showShortcutsModal
   );
 
-  // Global keyboard shortcuts for Frente de caixa
+  const handleRestorePersistedCart = useCallback((restored: {
+    items: CartItem[];
+    customerId: string;
+    discountType: "value" | "percent";
+    discountInput: string;
+    notes: string;
+    payment: string;
+  }) => {
+    setCart(restored.items);
+    setSelectedCustomerId(restored.customerId);
+    setSaleDiscountType(restored.discountType);
+    setSaleDiscountInput(restored.discountInput);
+    setSaleNotes(restored.notes);
+    setPayment(restored.payment);
+    idempotencyKeyRef.current = generateIdempotencyKey();
+    setNotice("Carrinho anterior recuperado automaticamente.");
+  }, []);
+
+  useCartAutoPersistence({
+    enabled: Boolean(authUser),
+    products,
+    cart,
+    customerId: selectedCustomerId,
+    discountType: saleDiscountType,
+    discountInput: saleDiscountInput,
+    notes: saleNotes,
+    payment,
+    onRestore: handleRestorePersistedCart
+  });
+
+  useBarcodeScanner({
+    enabled: Boolean(authUser && page === "Frente de caixa" && !anyModalOpen),
+    onScan: (rawCode) => {
+      const clean = sanitizeBarcode(rawCode);
+      if (!clean) return;
+      const term = clean.toLocaleLowerCase();
+      const exact = products.find((p) => (p.barcode || "").trim().toLocaleLowerCase() === term)
+        || products.find((p) => (p.sku || "").trim().toLocaleLowerCase() === term);
+      if (exact) {
+        addToCart(exact, 1);
+        if (scannerSound) playScanBeep("ok");
+      } else {
+        if (scannerSound) playScanBeep("error");
+        setNotice(`Código não encontrado: ${clean}`);
+      }
+    }
+  });
+
+  const checkoutRef = useRef<() => void>(() => {});
+  const changeQtyRef = useRef<(id: string, delta: number) => void>(() => {});
+  const lastCartItemIdRef = useRef<string | null>(null);
+  lastCartItemIdRef.current = cart.length ? cart[cart.length - 1].product.id : null;
+
+  // Global keyboard shortcuts for Frente de caixa (zero stale closures)
   useEffect(() => {
     if (!authUser || page !== "Frente de caixa") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (showShortcutsModal) { setShowShortcutsModal(false); return; }
         if (saleSuccessModal) { setSaleSuccessModal(null); return; }
         if (pixQrModal) { setPixQrModal(null); return; }
         if (showHoldPrompt) { setShowHoldPrompt(false); return; }
         if (showHeldList) { setShowHeldList(false); return; }
         if (search) { setSearch(""); searchInputRef.current?.focus(); }
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      const isEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
+
+      if (e.key === "F1" || (!isEditable && e.key === "?")) {
+        e.preventDefault();
+        setShowShortcutsModal((prev) => !prev);
         return;
       }
       if (anyModalOpen) return;
@@ -367,7 +428,7 @@ export default function App() {
         searchInputRef.current?.select();
       } else if (e.key === "F4") {
         e.preventDefault();
-        if (cart.length && !busy) checkout();
+        if (cart.length && !busy && !checkoutInFlightRef.current) checkoutRef.current();
       } else if (e.key === "F8") {
         e.preventDefault();
         discountInputRef.current?.focus();
@@ -376,11 +437,24 @@ export default function App() {
         e.preventDefault();
         if (cart.length) setShowHoldPrompt(true);
         else setShowHeldList(true);
+      } else if (e.altKey && ["1", "2", "3", "4"].includes(e.key)) {
+        e.preventDefault();
+        const method = PAYMENT_METHODS[Number(e.key) - 1];
+        if (method) {
+          setPayment(method);
+          if (method !== "Dinheiro" && !splitEnabled) setCashReceivedInput("");
+        }
+      } else if (!isEditable && (e.key === "+" || e.key === "=") && lastCartItemIdRef.current) {
+        e.preventDefault();
+        changeQtyRef.current(lastCartItemIdRef.current, 1);
+      } else if (!isEditable && e.key === "-" && lastCartItemIdRef.current) {
+        e.preventDefault();
+        changeQtyRef.current(lastCartItemIdRef.current, -1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [authUser, page, anyModalOpen, cart.length, busy, search, saleSuccessModal, pixQrModal, showHoldPrompt, showHeldList]);
+  }, [authUser, page, anyModalOpen, cart.length, busy, search, splitEnabled, saleSuccessModal, pixQrModal, showHoldPrompt, showHeldList, showShortcutsModal]);
 
   async function loadPrinterConfiguration() {
     setPrinterBusy(true);
@@ -661,12 +735,14 @@ export default function App() {
   }
 
   async function checkout(overrideMeta?: { externalId?: string; provider?: string; nsu?: string | null }) {
+    if (checkoutInFlightRef.current) return;
     if (!cash) { setNotice("Abra o caixa antes de registrar vendas."); setShowCash(true); return; }
     if (!cart.length) return;
     if (cashInsufficient) { setNotice("O valor recebido em dinheiro é menor que o valor cobrado em dinheiro."); return; }
+    if (splitEnabled && !splitSummary.isValid) { setNotice("Informe um valor válido para a primeira forma de pagamento."); return; }
+    checkoutInFlightRef.current = true;
     setBusy(true);
     try {
-      const firstVal = Math.round((Number(firstAmount.replace(",", ".")) || 0) * 100) / 100;
       const attachCardMeta = (m: string) => (m === "Débito" || m === "Crédito")
         ? {
             cardBrand: cardBrand || undefined,
@@ -676,23 +752,26 @@ export default function App() {
             provider: overrideMeta?.provider
           }
         : (m === "PIX" && overrideMeta?.externalId ? { externalId: overrideMeta.externalId, provider: overrideMeta.provider } : {});
-      const payments = cartTotal === 0
+      const payments = cartTotalCents === 0
         ? []
         : splitEnabled
           ? [
-              { method: payment, amount: firstVal, ...attachCardMeta(payment) },
-              { method: secondPayment, amount: Math.round((cartTotal - firstVal) * 100) / 100, ...attachCardMeta(secondPayment) }
+              { method: payment, amount: splitSummary.firstAmount, ...attachCardMeta(payment) },
+              { method: secondPayment, amount: splitSummary.secondAmount, ...attachCardMeta(secondPayment) }
             ]
           : [{ method: payment, amount: cartTotal, ...attachCardMeta(payment) }];
       const result = await window.smkon.createSale({
-        items: cart.map((i) => ({ productId: i.product.id, quantity: i.quantity, unitPrice: i.product.price, discountAmount: i.discountAmount })),
+        items: cart.map((i) => ({ productId: i.product.id, quantity: normalizeQty(i.quantity), unitPrice: i.product.price, discountAmount: i.discountAmount })),
         payments,
         customerId: selectedCustomerId || undefined,
         discountAmount: cartDiscountAmount,
         cashReceived: cashPaymentPortion > 0 && parsedCashReceived !== null && Number.isFinite(parsedCashReceived) ? parsedCashReceived : undefined,
         notes: saleNotes.trim() || undefined,
-        total: cartTotal
+        total: cartTotal,
+        idempotencyKey: idempotencyKeyRef.current
       });
+      clearCartSnapshot();
+      idempotencyKeyRef.current = generateIdempotencyKey();
       setCart([]); setSplitEnabled(false); setFirstAmount(""); setCashReceivedInput("");
       setSaleDiscountInput(""); setSelectedCustomerId(""); setSaleNotes(""); setEditingCartItemId(null);
       setCardBrand(""); setCardInstallments("1"); setCardNsu("");
@@ -718,8 +797,13 @@ export default function App() {
       }
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Não foi possível concluir a venda.");
-    } finally { setBusy(false); }
+    } finally {
+      checkoutInFlightRef.current = false;
+      setBusy(false);
+    }
   }
+  checkoutRef.current = () => { checkout(); };
+  changeQtyRef.current = changeQty;
 
   async function confirmHoldSale(label: string, notes: string) {
     try {
@@ -1035,7 +1119,7 @@ export default function App() {
     return (
       <div className="auth-screen">
         <div className="auth-card">
-          <div className="auth-symbol-wrap"><BrandMark className="auth-symbol" /></div>
+          <BrandMark className="auth-symbol" size={56} />
           <h1>SMKON PDV</h1>
           <p>Inicializando ambiente seguro...</p>
         </div>
@@ -1047,7 +1131,7 @@ export default function App() {
     return (
       <div className="auth-screen">
         <form className="auth-card" onSubmit={setupRequired ? submitFirstAdmin : submitLogin}>
-          <div className="auth-symbol-wrap"><BrandMark className="auth-symbol" /></div>
+          <BrandMark className="auth-symbol" size={56} />
           <h1>SMKON PDV</h1>
           <p>{setupRequired ? "Configure o administrador principal para proteger este terminal." : "Entre com seu PIN de operador para acessar o caixa."}</p>
           {setupRequired ? (
@@ -1098,9 +1182,7 @@ export default function App() {
   const filteredCustomers = customers.filter((c) => `${c.name} ${c.document || ""} ${c.phone || ""} ${c.email || ""}`.toLowerCase().includes(directorySearch.toLowerCase()));
   const filteredSuppliers = suppliers.filter((s) => `${s.name} ${s.document || ""} ${s.phone || ""} ${s.email || ""}`.toLowerCase().includes(directorySearch.toLowerCase()));
 
-  const quickCashBills = cashPaymentPortion > 0
-    ? [cashPaymentPortion, ...[10, 20, 50, 100, 200].filter((b) => b > cashPaymentPortion)].slice(0, 5)
-    : [];
+  const quickCashBills = useMemo(() => calcQuickCashBills(cashPaymentPortionCents), [cashPaymentPortionCents]);
 
   return (
     <div className="app-shell">
@@ -1297,6 +1379,21 @@ export default function App() {
                 <span><kbd>F8</kbd> Desconto</span>
                 <span><kbd>F9</kbd> {cart.length ? "Pausar venda" : "Ver espera"}</span>
                 <span><kbd>2*SKU</kbd> Multiplicador</span>
+                <button
+                  type="button"
+                  className="shortcut-help-btn"
+                  onClick={() => {
+                    const next = !scannerSound;
+                    setScannerSound(next);
+                    try { window.localStorage.setItem(POS_SOUND_KEY, next ? "on" : "off"); } catch {}
+                  }}
+                  title={scannerSound ? "Desativar som do leitor" : "Ativar som do leitor"}
+                >
+                  {scannerSound ? <Volume2 size={13} /> : <VolumeX size={13} />} Som
+                </button>
+                <button type="button" className="shortcut-help-btn" onClick={() => setShowShortcutsModal(true)} title="Ver todos os atalhos (F1 ou ?)">
+                  <Keyboard size={13} /> Atalhos <kbd>F1</kbd>
+                </button>
               </div>
               <div className="searchbox">
                 <Search size={18} />
@@ -1305,7 +1402,7 @@ export default function App() {
                   autoFocus
                   placeholder="Buscar produto, bipar código ou digitar 2*código..."
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => setSearch(sanitizeSearchQuery(e.target.value))}
                   onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleBarcodeOrSearchEnter(); } }}
                 />
                 {search && <button type="button" className="icon-btn" onClick={() => setSearch("")}><X size={15} /></button>}
@@ -1340,7 +1437,19 @@ export default function App() {
                 <div><h2>Venda atual</h2><p>{cartCount} item(ns)</p></div>
                 <div className="actions-cell">
                   <button className="icon-btn" disabled={!cart.length} onClick={() => setShowHoldPrompt(true)} title="Pausar venda (F9)"><PauseCircle size={17} /></button>
-                  <button className="icon-btn" disabled={!cart.length} onClick={() => { setCart([]); setSaleDiscountInput(""); setCashReceivedInput(""); }} title="Limpar carrinho"><X size={18} /></button>
+                  <button
+                    className="icon-btn"
+                    disabled={!cart.length}
+                    onClick={() => {
+                      if (!window.confirm(`Limpar ${cartCount} item(ns) do carrinho atual?`)) return;
+                      clearCartSnapshot();
+                      idempotencyKeyRef.current = generateIdempotencyKey();
+                      setCart([]); setSaleDiscountInput(""); setCashReceivedInput(""); setFirstAmount(""); setSplitEnabled(false);
+                    }}
+                    title="Limpar carrinho"
+                  >
+                    <X size={18} />
+                  </button>
                 </div>
               </div>
 
@@ -1356,8 +1465,8 @@ export default function App() {
 
               <div className="cart-items">
                 {cart.length === 0 ? <Empty text="Adicione produtos para iniciar a venda." /> : cart.map((i) => {
-                  const gross = Math.round(i.product.price * i.quantity * 100) / 100;
-                  const net = Math.max(0, gross - i.discountAmount);
+                  const gross = fromCents(calcLineGrossCents(i.product.price, i.quantity));
+                  const net = fromCents(calcLineNetCents(i));
                   const isEditingDisc = editingCartItemId === i.product.id;
                   return (
                     <div className="cart-row" key={i.product.id}>
@@ -1419,12 +1528,13 @@ export default function App() {
                 </div>
 
                 <div className="payment-methods-grid">
-                  {["PIX", "Dinheiro", "Débito", "Crédito"].map((m) => (
+                  {PAYMENT_METHODS.map((m, idx) => (
                     <button
                       key={m}
                       type="button"
                       className={`pay-pill ${payment === m ? "active" : ""}`}
                       onClick={() => { setPayment(m); if (m !== "Dinheiro" && !splitEnabled) setCashReceivedInput(""); }}
+                      title={`Alt+${idx + 1}`}
                     >
                       {m}
                     </button>
@@ -1448,7 +1558,7 @@ export default function App() {
                         <option>Dinheiro</option><option>PIX</option><option>Débito</option><option>Crédito</option>
                       </select>
                     </label>
-                    <div className="change-line"><span>Restante</span><b>{money(Math.max(0, cartTotal - (Number(firstAmount) || 0)))}</b></div>
+                    <div className="change-line"><span>Restante</span><b>{money(splitSummary.secondAmount)}</b></div>
                   </div>
                 )}
 
@@ -1475,7 +1585,7 @@ export default function App() {
                     {parsedCashReceived !== null && (
                       <div className={`change-line ${cashInsufficient ? "warning" : ""}`}>
                         <span>{cashInsufficient ? "Falta" : "Troco"}</span>
-                        <b>{cashInsufficient ? money(cashPaymentPortion - (parsedCashReceived || 0)) : money(cashChangePreview)}</b>
+                        <b>{cashInsufficient ? money(cashChangeState.missingAmount) : money(cashChangePreview)}</b>
                       </div>
                     )}
                   </div>
@@ -1497,11 +1607,7 @@ export default function App() {
                       <label>Bandeira
                         <select value={cardBrand} onChange={(e) => setCardBrand(e.target.value)}>
                           <option value="">Opcional</option>
-                          <option value="Visa">Visa</option>
-                          <option value="Mastercard">Mastercard</option>
-                          <option value="Elo">Elo</option>
-                          <option value="Amex">Amex</option>
-                          <option value="Hipercard">Hipercard</option>
+                          {CARD_BRANDS.map((brand) => <option key={brand} value={brand}>{brand}</option>)}
                         </select>
                       </label>
                       {(payment === "Crédito" || (splitEnabled && secondPayment === "Crédito")) ? (
@@ -1538,7 +1644,7 @@ export default function App() {
 
                 <button
                   className="primary checkout"
-                  disabled={!cart.length || busy || cashInsufficient || (splitEnabled && (!(Number(firstAmount) > 0) || Number(firstAmount) >= cartTotal))}
+                  disabled={!cart.length || busy || cashInsufficient || (splitEnabled && !splitSummary.isValid)}
                   onClick={() => checkout()}
                 >
                   <CreditCard size={18} />{busy ? "Processando..." : "Finalizar venda (F4)"}
@@ -2376,6 +2482,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {showShortcutsModal && <ShortcutsHelpModal onClose={() => setShowShortcutsModal(false)} />}
 
       {page !== "Frente de caixa" && (
         <Suspense fallback={null}>
