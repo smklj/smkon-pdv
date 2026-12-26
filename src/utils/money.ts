@@ -1,9 +1,16 @@
 import type { Product } from "../types";
+import { resolveEffectiveUnitPrice } from "./scaleBarcode";
 
 export type CartItem = {
   product: Product;
   quantity: number;
   discountAmount: number;
+};
+
+export type MultiPaymentEntry = {
+  id: string;
+  method: string;
+  amountInput: string;
 };
 
 /**
@@ -49,12 +56,50 @@ export function calcLineGrossCents(unitPrice: number, quantity: number): number 
 }
 
 /**
- * Calcula o valor líquido de uma linha do carrinho em centavos inteiros.
+ * Calcula o valor líquido de uma linha do carrinho em centavos inteiros,
+ * aplicando automaticamente o preço de atacarejo quando atingida a quantidade mínima.
  */
 export function calcLineNetCents(item: CartItem): number {
-  const grossCents = calcLineGrossCents(item.product.price, item.quantity);
+  const effectivePrice = resolveEffectiveUnitPrice(item.product, item.quantity);
+  const grossCents = calcLineGrossCents(effectivePrice, item.quantity);
   const discCents = Math.max(0, Math.min(grossCents, toCents(item.discountAmount)));
   return Math.max(0, grossCents - discCents);
+}
+
+/**
+ * Calcula pagamento múltiplo ilimitado (2, 3, 4+ formas simultâneas) em centavos inteiros.
+ */
+export function calcMultiPayments(cartTotalCents: number, entries: MultiPaymentEntry[]) {
+  const normalized = entries.map((e) => ({
+    id: e.id,
+    method: e.method,
+    cents: Math.max(0, toCents(e.amountInput))
+  }));
+  const allocatedCents = normalized.reduce((s, e) => s + e.cents, 0);
+  const remainingCents = Math.max(0, cartTotalCents - allocatedCents);
+  const overpaidCents = Math.max(0, allocatedCents - cartTotalCents);
+  const cashPortionCents = normalized.filter((e) => e.method === "Dinheiro").reduce((s, e) => s + e.cents, 0);
+  const pixPortionCents = normalized.filter((e) => e.method === "PIX").reduce((s, e) => s + e.cents, 0);
+  const isValid =
+    cartTotalCents === 0 ||
+    (normalized.length > 0 &&
+      normalized.every((e) => e.cents > 0) &&
+      Math.abs(allocatedCents - cartTotalCents) <= 1);
+
+  return {
+    entries: normalized.map((e) => ({ ...e, amount: fromCents(e.cents) })),
+    allocatedCents,
+    allocatedAmount: fromCents(allocatedCents),
+    remainingCents,
+    remainingAmount: fromCents(remainingCents),
+    overpaidCents,
+    overpaidAmount: fromCents(overpaidCents),
+    cashPortionCents,
+    cashPortion: fromCents(cashPortionCents),
+    pixPortionCents,
+    pixPortion: fromCents(pixPortionCents),
+    isValid
+  };
 }
 
 export type CartTotals = {

@@ -12,8 +12,18 @@ import {
 } from "./platform/rbac";
 import { ensurePlatformSchema } from "./platform/schema";
 import { createPlatformServices } from "./platform/services";
+import { ensureUniversalSchema } from "./universal/schema";
+import { createUniversalService } from "./universal/service";
 
-type ProductInput = { id?: string; name: string; sku: string; barcode?: string; category?: string; size?: string; color?: string; reference?: string; brand?: string; description?: string; promo_price?: number | null; expiration_date?: string | null; price: number; cost?: number; stock?: number; ncm?: string; cfop?: string; csosn?: string; unit?: string; origin?: string };
+type ProductInput = {
+  id?: string; name: string; sku: string; barcode?: string; category?: string;
+  size?: string; color?: string; reference?: string; brand?: string; description?: string;
+  promo_price?: number | null; expiration_date?: string | null; price: number; cost?: number;
+  stock?: number; ncm?: string; cfop?: string; csosn?: string; unit?: string; origin?: string;
+  item_type?: "product" | "service" | "kit"; image_data?: string | null; is_weighted?: number;
+  wholesale_min_qty?: number; wholesale_price?: number | null; lot_number?: string | null;
+  track_serial?: number; warranty_days?: number; kitchen_sector?: string | null;
+};
 type SalePaymentInput = { method: string; amount: number; cardBrand?: string; installments?: number; nsu?: string; externalId?: string; provider?: string };
 type SaleInput = {
   items: Array<{ productId: string; quantity: number; unitPrice: number; discountAmount?: number }>;
@@ -333,6 +343,8 @@ export function openDatabase(filename: string) {
   migrateOperatorsForThreeRoles(db);
   ensurePlatformSchema(db);
   const platform = createPlatformServices(db);
+  ensureUniversalSchema(db);
+  const universal = createUniversalService(db);
   if (!saleItemColumns.some(column => column.name === "original_unit_price")) {
     db.exec("ALTER TABLE sale_items ADD COLUMN original_unit_price REAL");
   }
@@ -470,16 +482,17 @@ export function openDatabase(filename: string) {
       COALESCE(SUM(CASE WHEN s.status='completed' THEN s.total ELSE 0 END),0) AS total_spent
       FROM customers c LEFT JOIN sales s ON s.customer_id=c.id
       GROUP BY c.id ORDER BY c.name`).all(),
-    saveCustomer: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}, operator?:OperatorIdentity) => {
+    saveCustomer: (person: {id?:string;name:string;document?:string;phone?:string;email?:string;credit_limit?:number}, operator?:OperatorIdentity) => {
       if (!person.name?.trim()) throw new Error("Informe o nome do cliente.");
       const id = person.id?.trim() || randomUUID();
+      const creditLimit = Math.max(0, Number(person.credit_limit ?? 0) || 0);
       const existing = person.id ? db.prepare("SELECT id FROM customers WHERE id=?").get(id) : undefined;
       if (existing) {
-        db.prepare("UPDATE customers SET name=?,document=?,phone=?,email=? WHERE id=?")
-          .run(person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, id);
+        db.prepare("UPDATE customers SET name=?,document=?,phone=?,email=?,credit_limit=? WHERE id=?")
+          .run(person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, creditLimit, id);
       } else {
-        db.prepare("INSERT INTO customers (id,name,document,phone,email) VALUES (?,?,?,?,?)")
-          .run(id, person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null);
+        db.prepare("INSERT INTO customers (id,name,document,phone,email,credit_limit) VALUES (?,?,?,?,?,?)")
+          .run(id, person.name.trim(), person.document?.trim() || null, person.phone?.trim() || null, person.email?.trim() || null, creditLimit);
       }
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"customer",id,existing?"customer.updated":"customer.created",JSON.stringify({name:person.name.trim(),operator:operator?.name}));
@@ -642,6 +655,15 @@ export function openDatabase(filename: string) {
         reference:p.reference?.trim() || null, brand:p.brand?.trim() || null, description:p.description?.trim() || null,
         promo_price: p.promo_price !== undefined && p.promo_price !== null && Number.isFinite(Number(p.promo_price)) ? Number(p.promo_price) : null,
         expiration_date: p.expiration_date?.trim() || null,
+        item_type: (p.item_type === "service" || p.item_type === "kit") ? p.item_type : "product",
+        image_data: p.image_data ? String(p.image_data).slice(0, 350000) : null,
+        is_weighted: p.is_weighted ? 1 : 0,
+        wholesale_min_qty: Math.max(0, Number(p.wholesale_min_qty ?? 0) || 0),
+        wholesale_price: p.wholesale_price !== undefined && p.wholesale_price !== null && Number(p.wholesale_price) > 0 ? Number(p.wholesale_price) : null,
+        lot_number: p.lot_number?.trim().slice(0, 48) || null,
+        track_serial: p.track_serial ? 1 : 0,
+        warranty_days: Math.max(0, Math.floor(Number(p.warranty_days ?? 0) || 0)),
+        kitchen_sector: p.kitchen_sector?.trim().slice(0, 32) || null,
         ncm:(p.ncm || "61091000").replace(/\D/g,"").padStart(8,"0").slice(0,8),
         cfop:(p.cfop || "5102").replace(/\D/g,"").padStart(4,"0").slice(0,4),
         csosn:(p.csosn || "102").replace(/\D/g,"").slice(0,3) || "102",
@@ -651,10 +673,12 @@ export function openDatabase(filename: string) {
       if (existing) {
         db.prepare(`UPDATE products SET name=@name,sku=@sku,barcode=@barcode,category=@category,size=@size,
           color=@color,reference=@reference,brand=@brand,description=@description,promo_price=@promo_price,expiration_date=@expiration_date,
+          item_type=@item_type,image_data=@image_data,is_weighted=@is_weighted,wholesale_min_qty=@wholesale_min_qty,wholesale_price=@wholesale_price,
+          lot_number=@lot_number,track_serial=@track_serial,warranty_days=@warranty_days,kitchen_sector=@kitchen_sector,
           ncm=@ncm,cfop=@cfop,csosn=@csosn,unit=@unit,origin=@origin,price=@price,cost=@cost,stock=@stock,updated_at=CURRENT_TIMESTAMP WHERE id=@id`).run(values);
       } else {
-        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,reference,brand,description,promo_price,expiration_date,ncm,cfop,csosn,unit,origin,price,cost,stock)
-          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@reference,@brand,@description,@promo_price,@expiration_date,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
+        db.prepare(`INSERT INTO products (id,name,sku,barcode,category,size,color,reference,brand,description,promo_price,expiration_date,item_type,image_data,is_weighted,wholesale_min_qty,wholesale_price,lot_number,track_serial,warranty_days,kitchen_sector,ncm,cfop,csosn,unit,origin,price,cost,stock)
+          VALUES (@id,@name,@sku,@barcode,@category,@size,@color,@reference,@brand,@description,@promo_price,@expiration_date,@item_type,@image_data,@is_weighted,@wholesale_min_qty,@wholesale_price,@lot_number,@track_serial,@warranty_days,@kitchen_sector,@ncm,@cfop,@csosn,@unit,@origin,@price,@cost,@stock)`).run(values);
       }
       db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
         .run(randomUUID(),"product",id,existing?"product.updated":"product.created",JSON.stringify({sku:values.sku,name:values.name}));
@@ -785,7 +809,7 @@ export function openDatabase(filename: string) {
         }
       }
       if (!sale.items?.length) throw new Error("Adicione pelo menos um produto.");
-      const allowedMethods = ["Dinheiro", "PIX", "Débito", "Crédito"];
+      const allowedMethods = ["Dinheiro", "PIX", "Débito", "Crédito", "Crediário", "Crédito Loja"];
       const payments = sale.payments?.length ? sale.payments : [{ method: sale.paymentMethod || "", amount: sale.total }];
       const saleDiscountRaw = Number(sale.discountAmount ?? 0);
       if (!Number.isFinite(saleDiscountRaw) || saleDiscountRaw < 0) throw new Error("Desconto da venda inválido.");
@@ -829,13 +853,28 @@ export function openDatabase(filename: string) {
         const number = (db.prepare("SELECT COALESCE(MAX(number),0)+1 AS n FROM sales").get() as {n:number}).n;
         let itemsSubtotalCents = 0;
         let totalItemDiscountsCents = 0;
-        const normalizedItems: Array<{productId:string;quantity:number;effectiveUnitPrice:number;lineTotal:number;unitCost:number;clampedDiscount:number;originalPrice:number}> = [];
+        const normalizedItems: Array<{productId:string;itemType:string;quantity:number;effectiveUnitPrice:number;lineTotal:number;unitCost:number;clampedDiscount:number;originalPrice:number}> = [];
         for (const item of sale.items) {
           const product = db.prepare("SELECT * FROM products WHERE id=? AND active=1").get(item.productId) as any;
           if (!product) throw new Error("Produto não encontrado.");
           if (!Number.isFinite(item.quantity) || item.quantity <= 0) throw new Error("Quantidade inválida.");
-          if (product.stock < item.quantity) throw new Error(`Estoque insuficiente: ${product.name}.`);
-          const unitPriceCents = toCents(Number(product.price));
+          const itemType = String(product.item_type || "product");
+          if (itemType === "product" && product.stock < item.quantity) {
+            throw new Error(`Estoque insuficiente: ${product.name}.`);
+          }
+          if (itemType === "kit") {
+            const components = db.prepare("SELECT k.component_product_id, k.quantity, p.name, p.stock FROM product_kit_items k JOIN products p ON p.id=k.component_product_id WHERE k.kit_product_id=?").all(product.id) as Array<{ component_product_id: string; quantity: number; name: string; stock: number }>;
+            for (const comp of components) {
+              const needed = comp.quantity * item.quantity;
+              if (comp.stock < needed) throw new Error(`Estoque insuficiente do componente "${comp.name}" para o kit ${product.name}.`);
+            }
+          }
+          const minWholesale = Number(product.wholesale_min_qty || 0);
+          const wholesalePrice = product.wholesale_price !== null && product.wholesale_price !== undefined ? Number(product.wholesale_price) : null;
+          const activePrice = (minWholesale > 0 && wholesalePrice && wholesalePrice > 0 && item.quantity >= minWholesale)
+            ? wholesalePrice
+            : Number(product.price);
+          const unitPriceCents = toCents(activePrice);
           const grossLineCents = Math.round(item.quantity * unitPriceCents);
           const itemDiscountCents = toCents(Number(item.discountAmount ?? 0));
           if (!Number.isFinite(Number(item.discountAmount ?? 0)) || itemDiscountCents < 0 || itemDiscountCents > grossLineCents + 1) {
@@ -849,12 +888,13 @@ export function openDatabase(filename: string) {
           totalItemDiscountsCents += clampedDiscountCents;
           normalizedItems.push({
             productId: product.id,
+            itemType,
             quantity: item.quantity,
             effectiveUnitPrice,
             lineTotal,
             unitCost: Number(product.cost) || 0,
             clampedDiscount: fromCents(clampedDiscountCents),
-            originalPrice: Number(product.price)
+            originalPrice: activePrice
           });
         }
         const itemsSubtotal = fromCents(itemsSubtotalCents);
@@ -886,14 +926,40 @@ export function openDatabase(filename: string) {
         const updateStock = db.prepare("UPDATE products SET stock=stock-? WHERE id=?");
         const insertSaleItem = db.prepare("INSERT INTO sale_items (id,sale_id,product_id,quantity,unit_price,line_total,unit_cost,discount_amount,original_unit_price) VALUES (?,?,?,?,?,?,?,?,?)");
         for (const item of normalizedItems) {
-          updateStock.run(item.quantity, item.productId);
+          if (item.itemType === "product") {
+            updateStock.run(item.quantity, item.productId);
+          } else if (item.itemType === "kit") {
+            const comps = db.prepare("SELECT component_product_id, quantity FROM product_kit_items WHERE kit_product_id=?").all(item.productId) as Array<{ component_product_id: string; quantity: number }>;
+            for (const c of comps) {
+              updateStock.run(c.quantity * item.quantity, c.component_product_id);
+            }
+          }
           insertSaleItem.run(randomUUID(), id, item.productId, item.quantity, item.effectiveUnitPrice, item.lineTotal, item.unitCost, item.clampedDiscount, item.originalPrice);
         }
         if (total > 0) {
           const insertPayment = db.prepare("INSERT INTO sale_payments (id,sale_id,method,amount,card_brand,installments,nsu,external_id,provider) VALUES (?,?,?,?,?,?,?,?,?)");
           for (const payment of payments) {
+            const payAmt = fromCents(toCents(payment.amount));
+            if (payment.method === "Crediário") {
+              if (!customer) throw new Error("Selecione um cliente cadastrado para vender no Crediário / Fiado.");
+              universal.createReceivable({
+                customerId: customer.id,
+                description: `Venda #${number} (Crediário)`,
+                dueDate: new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10),
+                totalAmount: payAmt,
+                saleId: id,
+                saleNumber: number
+              }, operator);
+            } else if (payment.method === "Crédito Loja") {
+              if (!customer) throw new Error("Selecione um cliente para usar Crédito Loja.");
+              const prof = db.prepare("SELECT store_credit FROM customer_profiles WHERE customer_id=?").get(customer.id) as { store_credit: number } | undefined;
+              if (!prof || toCents(prof.store_credit) < toCents(payAmt)) {
+                throw new Error(`Saldo de Crédito Loja insuficiente para ${customer.name}.`);
+              }
+              db.prepare("UPDATE customer_profiles SET store_credit = ROUND(MAX(0, store_credit - ?), 2), updated_at=CURRENT_TIMESTAMP WHERE customer_id=?").run(payAmt, customer.id);
+            }
             insertPayment.run(
-              randomUUID(), id, payment.method, Math.round(payment.amount * 100) / 100,
+              randomUUID(), id, payment.method, payAmt,
               payment.cardBrand?.trim() || null,
               payment.installments ? Number(payment.installments) : null,
               payment.nsu?.trim() || null,
@@ -1421,6 +1487,7 @@ export function openDatabase(filename: string) {
     },
     labels,
     platform,
+    universal,
     verifySupervisorPin,
     getOperatorEffectivePermissions: (op: OperatorSession) => getOperatorEffectivePermissions(db, op),
     saveOperatorCustomPermissions: (operatorId: string, input: any, actor: OperatorSession) => saveOperatorCustomPermissions(db, operatorId, input, actor),

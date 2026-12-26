@@ -1,9 +1,12 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage, Menu } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, Menu, screen } from "electron";
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
 import Database from "better-sqlite3";
 import QRCode from "qrcode";
 import { openDatabase } from "./store";
+import { logger } from "./logger";
+import { computeDeviceFingerprint, evaluateLicense, type SignedLicenseToken } from "./licensing";
 import { buildPixPayload } from "./pix";
 import { buildCashDrawerCommand, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
 import {
@@ -38,6 +41,7 @@ function decryptSecret(stored: string | null | undefined): string {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let customerDisplayWindow: BrowserWindow | null = null;
 let db: ReturnType<typeof openDatabase>;
 let cloudSync: ReturnType<typeof createCloudSyncManager>;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
@@ -119,7 +123,24 @@ const operatorPermissions:Record<string,Array<"admin"|"manager"|"operator">> = {
   "inventory:counts:list":["admin","manager","operator"], "inventory:counts:create":["admin","manager","operator"], "inventory:counts:items":["admin","manager","operator"], "inventory:counts:upsert":["admin","manager","operator"], "inventory:counts:apply":["admin","manager"],
   "units:list":["admin","manager","operator"], "units:save":["admin"], "units:transfers:list":["admin","manager"], "units:transfers:create":["admin","manager"],
   "catalog:media:list":["admin","manager","operator"], "catalog:media:save":["admin","manager"],
-  "audit:analytics":["admin","manager"], "approvals:resolve":["admin","manager"], "assistant:ask":["admin","manager","operator"]
+  "audit:analytics":["admin","manager"], "approvals:resolve":["admin","manager"], "assistant:ask":["admin","manager","operator"],
+  "universal:profile:get":["admin","manager","operator"], "universal:profile:save":["admin","manager"], "universal:profile:preset":["admin","manager"],
+  "universal:kits:get":["admin","manager","operator"], "universal:kits:save":["admin","manager"],
+  "universal:expiring:list":["admin","manager","operator"],
+  "universal:receivables:list":["admin","manager","operator"], "universal:receivables:create":["admin","manager","operator"],
+  "universal:receivables:pay":["admin","manager","operator"], "universal:receivables:payments":["admin","manager","operator"],
+  "universal:quotes:list":["admin","manager","operator"], "universal:quotes:save":["admin","manager","operator"], "universal:quotes:status":["admin","manager","operator"],
+  "universal:tables:list":["admin","manager","operator"], "universal:tables:save":["admin","manager"], "universal:tables:open":["admin","manager","operator"],
+  "universal:tables:add-item":["admin","manager","operator"], "universal:tables:item-status":["admin","manager","operator"],
+  "universal:tables:remove-item":["admin","manager","operator"], "universal:tables:status":["admin","manager","operator"],
+  "universal:os:list":["admin","manager","operator"], "universal:os:save":["admin","manager","operator"],
+  "universal:expenses:list":["admin","manager"], "universal:expenses:save":["admin","manager"], "universal:expenses:delete":["admin"],
+  "universal:card-fees:list":["admin","manager"], "universal:card-fees:save":["admin"],
+  "universal:dre:report":["admin","manager"],
+  "universal:import:csv-file":["admin","manager"], "universal:import:nfe-xml-file":["admin","manager"],
+  "customer-display:open":["admin","manager","operator"], "customer-display:update":["admin","manager","operator"], "customer-display:close":["admin","manager","operator"],
+  "diagnostics:read":["admin"], "diagnostics:export":["admin"],
+  "license:status":["admin","manager","operator"], "license:save":["admin"]
 };
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
   if(event.senderFrame !== event.sender.mainFrame) throw new Error("Origem IPC não autorizada.");
@@ -144,7 +165,7 @@ function protectedHandle(channel:string, listener:(event:Electron.IpcMainInvokeE
 function createWindow() {
   const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
   mainWindow = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 1280, minHeight: 720,
+    width: 1440, height: 900, minWidth: 960, minHeight: 640,
     backgroundColor: "#f4f6f8",
     title: "SMKON PDV",
     icon: path.join(app.getAppPath(), "build", "icon.ico"),
@@ -159,17 +180,119 @@ function createWindow() {
   mainWindow.setMenuBarVisibility(false);
   mainWindow.maximize();
   const webContentsId=mainWindow.webContents.id;
-  mainWindow.webContents.once("destroyed",()=>{sessions.delete(webContentsId);loginAttempts.delete(webContentsId);});
+  mainWindow.webContents.on("render-process-gone", (_e, details) => {
+    logger.error("renderer", "Processo de renderização encerrado inesperadamente", details);
+  });
+  mainWindow.webContents.once("destroyed",()=>{
+    sessions.delete(webContentsId);loginAttempts.delete(webContentsId);
+    if (customerDisplayWindow && !customerDisplayWindow.isDestroyed()) {
+      customerDisplayWindow.close();
+      customerDisplayWindow = null;
+    }
+  });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) mainWindow.loadURL(devUrl);
   else mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
 }
 
+function renderCustomerDisplayHtml(payload: {
+  storeName: string;
+  items: Array<{ name: string; quantity: number; lineTotal: number }>;
+  subtotal: number;
+  discount: number;
+  total: number;
+  changeAmount?: number;
+  statusMessage?: string;
+}) {
+  const esc = (s: string) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c] || c));
+  const brl = (n: number) => Number(n || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+  const rows = payload.items.length
+    ? payload.items.map((it) => `<div class="row"><span>${it.quantity}× ${esc(it.name)}</span><b>${brl(it.lineTotal)}</b></div>`).join("")
+    : `<div class="idle">Aguardando atendimento · Bem-vindo(a)!</div>`;
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"/><title>Tela do Cliente</title><style>
+    *{box-sizing:border-box;font-family:Inter,Segoe UI,sans-serif}
+    body{margin:0;background:#0e1726;color:#f8fafc;display:flex;flex-direction:column;height:100vh;padding:28px 36px}
+    header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #243247;padding-bottom:16px}
+    header h1{margin:0;font-size:26px;letter-spacing:.6px;color:#b8964a}
+    header span{font-size:14px;color:#94a3b8}
+    .list{flex:1;overflow:auto;padding:20px 0;display:flex;flex-direction:column;gap:12px}
+    .row{display:flex;justify-content:space-between;align-items:center;font-size:22px;padding:12px 16px;background:#162235;border-radius:12px;font-variant-numeric:tabular-nums}
+    .idle{margin:auto;font-size:28px;color:#94a3b8;text-align:center}
+    footer{border-top:1px solid #243247;padding-top:18px;display:flex;justify-content:space-between;align-items:flex-end}
+    .meta{font-size:16px;color:#cbd5e1;display:flex;flex-direction:column;gap:4px}
+    .total{font-size:52px;font-weight:800;color:#b8964a;font-variant-numeric:tabular-nums;line-height:1}
+    .status{margin-top:8px;color:#4ade80;font-size:20px;font-weight:700}
+  </style></head><body>
+    <header><h1>${esc(payload.storeName || "SMKON PDV")}</h1><span>ATENDIMENTO AO CLIENTE</span></header>
+    <div class="list">${rows}</div>
+    <footer>
+      <div class="meta">
+        <span>Subtotal: ${brl(payload.subtotal)}</span>
+        ${payload.discount > 0 ? `<span>Desconto: -${brl(payload.discount)}</span>` : ""}
+        ${payload.changeAmount && payload.changeAmount > 0 ? `<span class="status">Troco: ${brl(payload.changeAmount)}</span>` : ""}
+        ${payload.statusMessage ? `<span class="status">${esc(payload.statusMessage)}</span>` : ""}
+      </div>
+      <div class="total">${brl(payload.total)}</div>
+    </footer>
+  </body></html>`;
+}
+
+function openOrUpdateCustomerDisplay(payload?: {
+  storeName: string;
+  items: Array<{ name: string; quantity: number; lineTotal: number }>;
+  subtotal: number;
+  discount: number;
+  total: number;
+  changeAmount?: number;
+  statusMessage?: string;
+}, forceOpen = false) {
+  if (!customerDisplayWindow || customerDisplayWindow.isDestroyed()) {
+    if (!forceOpen) return { open: false };
+    const displays = screen.getAllDisplays();
+    const external = displays.find((d) => d.bounds.x !== 0 || d.bounds.y !== 0) || displays[0];
+    customerDisplayWindow = new BrowserWindow({
+      x: external.bounds.x + 40,
+      y: external.bounds.y + 40,
+      width: Math.min(1024, external.workAreaSize.width),
+      height: Math.min(680, external.workAreaSize.height),
+      title: "SMKON PDV · Tela do Cliente",
+      autoHideMenuBar: true,
+      backgroundColor: "#0e1726",
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    customerDisplayWindow.removeMenu();
+    customerDisplayWindow.on("closed", () => { customerDisplayWindow = null; });
+  }
+  const html = renderCustomerDisplayHtml(payload || { storeName: "SMKON PDV", items: [], subtotal: 0, discount: 0, total: 0 });
+  customerDisplayWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+  return { open: true };
+}
+
+function getLicensePath() {
+  return path.join(app.getPath("userData"), "license.json");
+}
+
+function getDeviceFingerprint() {
+  const machineSeed = `${os.hostname()}-${os.userInfo().username}-${app.getPath("userData")}`;
+  return computeDeviceFingerprint(machineSeed, process.platform, process.arch);
+}
+
+process.on("uncaughtException", (err) => { logger.error("main", "Uncaught exception", err); });
+process.on("unhandledRejection", (reason) => { logger.error("main", "Unhandled rejection", reason); });
+
 app.whenReady().then(() => {
+  logger.init(app.getPath("userData"));
+  logger.info("main", "Inicializando SMKON PDV", { version: app.getVersion(), platform: process.platform, arch: process.arch });
   Menu.setApplicationMenu(null);
   app.on("browser-window-created", (_event, window) => { window.removeMenu(); });
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
   db = openDatabase(databasePath);
+  try {
+    const check = db.pragma("integrity_check") as Array<{ integrity_check: string }>;
+    logger.info("db", "Verificação de integridade SQLite", check);
+  } catch (err) {
+    logger.error("db", "Falha na verificação de integridade SQLite", err);
+  }
   cloudSync = createCloudSyncManager({
     db,
     userDataDir: app.getPath("userData"),
@@ -1106,4 +1229,130 @@ function registerHandlers() {
   protectedHandle("audit:analytics", (event) => db.platform.getAuditAnalytics(sessions.get(event.sender.id)!));
   protectedHandle("approvals:resolve", (event, id: string, decision) => db.platform.resolveApprovalRequest(id, decision, sessions.get(event.sender.id)!));
   protectedHandle("assistant:ask", (event, question: string) => db.platform.askSmartAssistant(question, sessions.get(event.sender.id)!));
+
+  // --- Universal Commerce Engine IPC ---
+  protectedHandle("universal:profile:get", () => db.universal.getBusinessProfile());
+  protectedHandle("universal:profile:save", (event, input) => db.universal.saveBusinessProfile(input, sessions.get(event.sender.id)));
+  protectedHandle("universal:profile:preset", (event, segment) => db.universal.applySegmentPreset(segment, sessions.get(event.sender.id)));
+
+  protectedHandle("universal:kits:get", (_event, kitProductId: string) => db.universal.getKitComponents(kitProductId));
+  protectedHandle("universal:kits:save", (_event, kitProductId: string, items) => db.universal.saveKitComponents(kitProductId, items));
+  protectedHandle("universal:expiring:list", (_event, withinDays?: number) => db.universal.listExpiringProducts(withinDays));
+
+  protectedHandle("universal:receivables:list", (_event, status?: string) => db.universal.listReceivables(status));
+  protectedHandle("universal:receivables:create", (event, input) => db.universal.createReceivable(input, sessions.get(event.sender.id)));
+  protectedHandle("universal:receivables:pay", (event, input) => db.universal.receivePayment(input, sessions.get(event.sender.id)));
+  protectedHandle("universal:receivables:payments", (_event, receivableId: string) => db.universal.listReceivablePayments(receivableId));
+
+  protectedHandle("universal:quotes:list", () => db.universal.listQuotes());
+  protectedHandle("universal:quotes:save", (event, input) => db.universal.saveQuote(input, sessions.get(event.sender.id)));
+  protectedHandle("universal:quotes:status", (_event, id: string, status, convertedSaleId?: string) => db.universal.updateQuoteStatus(id, status, convertedSaleId));
+
+  protectedHandle("universal:tables:list", () => db.universal.listTables());
+  protectedHandle("universal:tables:save", (_event, input) => db.universal.saveTable(input));
+  protectedHandle("universal:tables:open", (_event, tableId: string, customerName?: string, waiterName?: string) => db.universal.openTable(tableId, customerName, waiterName));
+  protectedHandle("universal:tables:add-item", (_event, input) => db.universal.addTableItem(input));
+  protectedHandle("universal:tables:item-status", (_event, itemId: string, kitchenStatus) => db.universal.updateTableItemStatus(itemId, kitchenStatus));
+  protectedHandle("universal:tables:remove-item", (_event, itemId: string) => db.universal.removeTableItem(itemId));
+  protectedHandle("universal:tables:status", (_event, tableId: string, status) => db.universal.setTableStatus(tableId, status));
+
+  protectedHandle("universal:os:list", (_event, status?: string) => db.universal.listServiceOrders(status));
+  protectedHandle("universal:os:save", (event, input) => db.universal.saveServiceOrder(input, sessions.get(event.sender.id)));
+
+  protectedHandle("universal:expenses:list", (_event, fromDate?: string, toDate?: string) => db.universal.listExpenses(fromDate, toDate));
+  protectedHandle("universal:expenses:save", (event, input) => db.universal.saveExpense(input, sessions.get(event.sender.id)));
+  protectedHandle("universal:expenses:delete", (_event, id: string) => db.universal.deleteExpense(id));
+  protectedHandle("universal:card-fees:list", () => db.universal.listCardFeeRates());
+  protectedHandle("universal:card-fees:save", (_event, rates) => db.universal.saveCardFeeRates(rates));
+  protectedHandle("universal:dre:report", (_event, fromDate: string, toDate: string) => db.universal.getDreReport(fromDate, toDate));
+
+  protectedHandle("universal:import:csv-file", async (event) => {
+    const pick = await dialog.showOpenDialog(mainWindow!, {
+      title: "Importar catálogo de produtos (CSV)",
+      properties: ["openFile"],
+      filters: [{ name: "Planilha CSV", extensions: ["csv", "txt"] }]
+    });
+    if (pick.canceled || !pick.filePaths[0]) return { canceled: true };
+    const text = fs.readFileSync(pick.filePaths[0], "utf8");
+    const result = db.universal.importProductsCsv(text, sessions.get(event.sender.id));
+    return { canceled: false, ...result };
+  });
+
+  protectedHandle("universal:import:nfe-xml-file", async (event, defaultMarkupPct = 50) => {
+    const pick = await dialog.showOpenDialog(mainWindow!, {
+      title: "Importar XML de NF-e de compra (fornecedor)",
+      properties: ["openFile"],
+      filters: [{ name: "XML NF-e", extensions: ["xml"] }]
+    });
+    if (pick.canceled || !pick.filePaths[0]) return { canceled: true };
+    const xml = fs.readFileSync(pick.filePaths[0], "utf8");
+    const result = db.universal.importNfeXmlPurchase(xml, defaultMarkupPct, sessions.get(event.sender.id));
+    return { canceled: false, ...result };
+  });
+
+  protectedHandle("customer-display:open", (_event, payload) => openOrUpdateCustomerDisplay(payload, true));
+  protectedHandle("customer-display:update", (_event, payload) => openOrUpdateCustomerDisplay(payload, false));
+  protectedHandle("customer-display:close", () => {
+    if (customerDisplayWindow && !customerDisplayWindow.isDestroyed()) {
+      customerDisplayWindow.close();
+      customerDisplayWindow = null;
+    }
+    return { open: false };
+  });
+
+  protectedHandle("diagnostics:read", () => ({
+    version: app.getVersion(),
+    platform: `${process.platform} (${process.arch})`,
+    databasePath,
+    logs: logger.readRecentLogs(200)
+  }));
+
+  protectedHandle("diagnostics:export", async () => {
+    const save = await dialog.showSaveDialog(mainWindow!, {
+      title: "Exportar pacote de diagnóstico SMKON PDV",
+      defaultPath: `smkon-diagnostico-${new Date().toISOString().slice(0, 10)}.txt`,
+      filters: [{ name: "Relatório de texto", extensions: ["txt", "log"] }]
+    });
+    if (save.canceled || !save.filePath) return { canceled: true };
+    const report = [
+      `SMKON PDV Diagnóstico · v${app.getVersion()}`,
+      `Data: ${new Date().toISOString()}`,
+      `Sistema: ${process.platform} ${process.arch}`,
+      `Banco: ${databasePath}`,
+      `--- LOGS RECENTES ---`,
+      logger.readRecentLogs(400)
+    ].join("\n");
+    fs.writeFileSync(save.filePath, report, "utf8");
+    return { canceled: false, filePath: save.filePath };
+  });
+
+  protectedHandle("license:status", () => {
+    const fp = getDeviceFingerprint();
+    let token: SignedLicenseToken | null = null;
+    try {
+      const raw = fs.readFileSync(getLicensePath(), "utf8");
+      token = JSON.parse(raw) as SignedLicenseToken;
+    } catch {
+      token = null;
+    }
+    const evaluation = evaluateLicense(token, fp);
+    return {
+      deviceFingerprint: fp,
+      licenseId: token?.payload?.licenseId || null,
+      expiresAt: token?.payload?.expiresAt || null,
+      ...evaluation
+    };
+  });
+
+  protectedHandle("license:save", (_event, rawJson: string) => {
+    const parsed = JSON.parse(String(rawJson || "")) as SignedLicenseToken;
+    if (!parsed?.payload?.licenseId || !parsed?.payload?.plan) {
+      throw new Error("Token de licença inválido. Informe o JSON assinado fornecido pela SMKON.");
+    }
+    const fp = getDeviceFingerprint();
+    const evaluation = evaluateLicense(parsed, fp);
+    fs.writeFileSync(getLicensePath(), JSON.stringify(parsed, null, 2), { encoding: "utf8", mode: 0o600 });
+    logger.info("license", "Licença atualizada localmente", { licenseId: parsed.payload.licenseId, plan: parsed.payload.plan, status: evaluation.status });
+    return { deviceFingerprint: fp, licenseId: parsed.payload.licenseId, expiresAt: parsed.payload.expiresAt, ...evaluation };
+  });
 }

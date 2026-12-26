@@ -16,7 +16,15 @@ import type {
   AuditLogEntry,
   CloudStatus,
   CloudTenant,
-  SyncOutboxItem
+  SyncOutboxItem,
+  BusinessSegment,
+  UniversalFeatureFlags,
+  CustomerReceivable,
+  QuoteRecord,
+  PosTableRecord,
+  ServiceOrderRecord,
+  DreReport,
+  LicenseState
 } from "./types";
 
 declare global {
@@ -37,7 +45,7 @@ declare global {
       setProductActive: (id:string, active:boolean) => Promise<{success:boolean;active:boolean}>;
       saveProduct: (product: Partial<Product>) => Promise<Product>;
       listCustomers: () => Promise<Customer[]>;
-      saveCustomer: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}) => Promise<Customer>;
+      saveCustomer: (person: {id?:string;name:string;document?:string;phone?:string;email?:string;credit_limit?:number}) => Promise<Customer>;
       listSuppliers: () => Promise<Supplier[]>;
       saveSupplier: (person: {id?:string;name:string;document?:string;phone?:string;email?:string}) => Promise<Supplier>;
       inventoryInsights: (asOfDate:string) => Promise<{asOfDate:string;products:Array<{id:string;name:string;sku:string;category:string;stock:number;current_cost:number;sale_price:number;sold_30:number;last_sale_date:string|null;avg_daily:number;days_cover:number|null;suggested_purchase:number;last_purchase_date:string|null;last_supplier:string|null;last_supplier_cost:number|null;min_supplier_cost:number|null;max_supplier_cost:number|null}>}>;
@@ -174,6 +182,43 @@ declare global {
       getAuditAnalytics: () => Promise<any>;
       resolveApprovalRequest: (id: string, decision: string) => Promise<any>;
       askSmartAssistant: (question: string) => Promise<{answer:string;restricted?:boolean;suggestedAction?:{label:string;page:string}}>;
+      getBusinessProfile: () => Promise<UniversalFeatureFlags>;
+      saveBusinessProfile: (input: Partial<UniversalFeatureFlags>) => Promise<UniversalFeatureFlags>;
+      applySegmentPreset: (segment: BusinessSegment) => Promise<UniversalFeatureFlags>;
+      getKitComponents: (kitProductId: string) => Promise<Array<{id:string;component_product_id:string;component_name:string;component_sku:string;component_stock:number;quantity:number}>>;
+      saveKitComponents: (kitProductId: string, items: Array<{componentProductId:string;quantity:number}>) => Promise<any[]>;
+      listExpiringProducts: (withinDays?: number) => Promise<Array<{id:string;name:string;sku:string;category:string;stock:number;lot_number:string|null;expiration_date:string;price:number}>>;
+      listReceivables: (status?: string) => Promise<CustomerReceivable[]>;
+      createReceivable: (input: {customerId:string;description:string;dueDate:string;totalAmount:number}) => Promise<CustomerReceivable>;
+      receiveReceivablePayment: (input: {receivableId:string;amount:number;method:string;paymentDate?:string;notes?:string}) => Promise<{paidAmount:number;balance:number;status:string}>;
+      listReceivablePayments: (receivableId: string) => Promise<Array<{id:string;amount:number;method:string;payment_date:string;notes:string|null;operator_name:string|null;created_at:string}>>;
+      listQuotes: () => Promise<QuoteRecord[]>;
+      saveQuote: (input: any) => Promise<QuoteRecord>;
+      updateQuoteStatus: (id: string, status: string, convertedSaleId?: string) => Promise<QuoteRecord>;
+      listTables: () => Promise<PosTableRecord[]>;
+      saveTable: (input: {number:number;label:string;capacity?:number}) => Promise<PosTableRecord[]>;
+      openTable: (tableId: string, customerName?: string, waiterName?: string) => Promise<PosTableRecord[]>;
+      addTableItem: (input: {tableId:string;productId:string;quantity:number;notes?:string}) => Promise<PosTableRecord[]>;
+      updateTableItemStatus: (itemId: string, kitchenStatus: string) => Promise<PosTableRecord[]>;
+      removeTableItem: (itemId: string) => Promise<PosTableRecord[]>;
+      setTableStatus: (tableId: string, status: string) => Promise<PosTableRecord[]>;
+      listServiceOrders: (status?: string) => Promise<ServiceOrderRecord[]>;
+      saveServiceOrder: (input: any) => Promise<ServiceOrderRecord>;
+      listExpenses: (fromDate?: string, toDate?: string) => Promise<Array<{id:string;category:string;description:string;amount:number;expense_date:string;payment_method:string;operator_name:string|null}>>;
+      saveExpense: (input: {category:string;description:string;amount:number;expenseDate:string;paymentMethod?:string}) => Promise<any>;
+      deleteExpense: (id: string) => Promise<{success:boolean}>;
+      listCardFeeRates: () => Promise<Array<{id:string;method:string;fee_percent:number}>>;
+      saveCardFeeRates: (rates: Array<{method:string;fee_percent:number}>) => Promise<Array<{id:string;method:string;fee_percent:number}>>;
+      getDreReport: (fromDate: string, toDate: string) => Promise<DreReport>;
+      importProductsCsvFile: () => Promise<{canceled:boolean;imported?:number;updated?:number}>;
+      importNfeXmlFile: (defaultMarkupPct?: number) => Promise<{canceled:boolean;purchaseNumber?:number;nfeNumber?:string;supplierName?:string;total?:number;itemsCount?:number;createdProducts?:number;updatedProducts?:number}>;
+      openCustomerDisplay: (payload: any) => Promise<{open:boolean}>;
+      updateCustomerDisplay: (payload: any) => Promise<{open:boolean}>;
+      closeCustomerDisplay: () => Promise<{open:boolean}>;
+      readDiagnostics: () => Promise<{version:string;platform:string;databasePath:string;logs:string}>;
+      exportDiagnostics: () => Promise<{canceled:boolean;filePath?:string}>;
+      getLicenseStatus: () => Promise<LicenseState>;
+      saveLicenseToken: (rawJson: string) => Promise<LicenseState>;
     }
   }
 }

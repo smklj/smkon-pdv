@@ -6,13 +6,15 @@ import {
   Plus, Search, Settings, ShoppingCart, Store, Wallet, X, Check, LogOut,
   Clock, CheckCircle2, PauseCircle, QrCode, Eye, Tag, UserPlus, FileCheck2,
   Cloud, CloudOff, Users, ArrowRight, Bell, Bot, DollarSign, RotateCcw,
-  ShieldAlert, Sparkles, ClipboardCheck, Keyboard, Volume2, VolumeX
+  ShieldAlert, Sparkles, ClipboardCheck, Keyboard, Volume2, VolumeX,
+  Moon, Sun, Contrast, Monitor, PanelLeftClose, PanelLeftOpen, Command,
+  Utensils, Wrench, FileText, Sliders, Receipt, LayoutGrid, List, PlusCircle, Trash2
 } from "lucide-react";
 import JsBarcode from "jsbarcode";
 import type {
   AuditLogEntry, CashSession, CloudStatus, Customer, FiscalDocument, FiscalSettings, HeldSale,
-  PaymentIntegrations, PrinterSettings, Product, Sale, SaleItem, SalePayment,
-  StoreSettings, Supplier
+  PaymentIntegrations, PosTableRecord, PrinterSettings, Product, QuoteRecord, Sale, SaleItem,
+  SalePayment, ServiceOrderRecord, StoreSettings, Supplier, UniversalFeatureFlags
 } from "./types";
 import {
   AuditLogModal, CancelSaleModal, CashMovementModal, CustomerModal,
@@ -22,18 +24,29 @@ import {
 } from "./components/PosModals";
 import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigViews";
 import { BrandMark } from "./components/BrandMark";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsHelpModal } from "./components/pos/ShortcutsHelpModal";
-import { CARD_BRANDS, PAYMENT_METHODS, POS_SOUND_KEY } from "./constants/pos";
+import { SupervisorPinModal } from "./components/pos/SupervisorPinModal";
+import { ALL_PAYMENT_METHODS, CARD_BRANDS, PAYMENT_METHODS, POS_DENSITY_KEY, POS_SOUND_KEY, POS_THEME_KEY } from "./constants/pos";
 import {
   calcCartTotals, calcCashChange, calcLineGrossCents, calcLineNetCents,
-  calcQuickCashBills, calcSplitPayments, fromCents, normalizeQty, toCents,
-  type CartItem
+  calcMultiPayments, calcQuickCashBills, calcSplitPayments, fromCents, normalizeQty,
+  type CartItem, type MultiPaymentEntry
 } from "./utils/money";
+import { matchScaleProduct, resolveEffectiveUnitPrice } from "./utils/scaleBarcode";
 import { generateIdempotencyKey, sanitizeBarcode, sanitizeSearchQuery } from "./utils/sanitize";
 import { useDebouncedValue } from "./hooks/useDebouncedValue";
 import { playScanBeep, useBarcodeScanner } from "./hooks/useBarcodeScanner";
 import { clearCartSnapshot, useCartAutoPersistence } from "./hooks/usePersistedCart";
 import type { LabelSubTab } from "./labels/LabelModuleView";
+
+const TablesComandasView = lazy(() => import("./universal/UniversalModules").then((m) => ({ default: m.TablesComandasView })));
+const ServiceOrdersView = lazy(() => import("./universal/UniversalModules").then((m) => ({ default: m.ServiceOrdersView })));
+const ReceivablesFiadoView = lazy(() => import("./universal/UniversalModules").then((m) => ({ default: m.ReceivablesFiadoView })));
+const QuotesView = lazy(() => import("./universal/UniversalModules").then((m) => ({ default: m.QuotesView })));
+const DreExpensesView = lazy(() => import("./universal/UniversalModules").then((m) => ({ default: m.DreExpensesView })));
+const UniversalControlView = lazy(() => import("./universal/UniversalModules").then((m) => ({ default: m.UniversalControlView })));
 
 // Code splitting: secondary modules load on demand so POS startup stays fast
 const LabelModuleView = lazy(() => import("./labels/LabelModuleView").then((m) => ({ default: m.LabelModuleView })));
@@ -152,6 +165,34 @@ export default function App() {
   const [heldSales, setHeldSales] = useState<HeldSale[]>([]);
   const [editingCartItemId, setEditingCartItemId] = useState<string | null>(null);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [themeMode, setThemeMode] = useState<"light" | "dark" | "contrast">(() => {
+    try {
+      const saved = window.localStorage.getItem(POS_THEME_KEY);
+      return saved === "dark" || saved === "contrast" ? saved : "light";
+    } catch { return "light"; }
+  });
+  const [posDensity, setPosDensity] = useState<"touch" | "dense">(() => {
+    try { return window.localStorage.getItem(POS_DENSITY_KEY) === "dense" ? "dense" : "touch"; } catch { return "touch"; }
+  });
+  const [businessProfile, setBusinessProfile] = useState<UniversalFeatureFlags>({
+    segment: "all", enableWeightedScale: true, scaleBarcodeMode: "weight", enableLotsExpiry: true,
+    enableWholesalePricing: true, enableVariantsMatrix: true, enableTablesComandas: true,
+    tableServiceFeePercent: 10, enableServiceOrders: true, enableServicesCatalog: true,
+    enableKitsCombos: true, enableReceivablesFiado: true, enableQuotes: true,
+    enableBlindCashClose: false, enableAutoBackupOnClose: true, enableProductPhotos: true,
+    enableCustomerDisplay: true
+  });
+  const [expiringProducts, setExpiringProducts] = useState<Array<{ id: string; name: string; sku: string; expiration_date: string; stock: number }>>([]);
+  const [multiPayments, setMultiPayments] = useState<MultiPaymentEntry[]>([]);
+  const [supervisorPrompt, setSupervisorPrompt] = useState<{
+    title: string;
+    reason: string;
+    onAuthorize: (pin: string) => Promise<void>;
+  } | null>(null);
+  const [activeTableIdToClear, setActiveTableIdToClear] = useState<string | null>(null);
+  const [activeQuoteIdToConvert, setActiveQuoteIdToConvert] = useState<string | null>(null);
   const [scannerSound, setScannerSound] = useState<boolean>(() => {
     try { return window.localStorage.getItem(POS_SOUND_KEY) !== "off"; } catch { return true; }
   });
@@ -226,13 +267,25 @@ export default function App() {
   const [purchaseBusy, setPurchaseBusy] = useState(false);
   const [purchaseError, setPurchaseError] = useState("");
 
-  const emptyProductForm = { name: "", sku: "", barcode: "", category: "Geral", size: "", color: "", ncm: "61091000", cfop: "5102", csosn: "102", unit: "UN", origin: "0", price: "", cost: "", stock: "" };
+  const emptyProductForm = {
+    name: "", sku: "", barcode: "", category: "Geral", size: "", color: "",
+    ncm: "61091000", cfop: "5102", csosn: "102", unit: "UN", origin: "0",
+    price: "", cost: "", stock: "",
+    item_type: "product" as "product" | "service" | "kit",
+    image_data: "",
+    is_weighted: false,
+    wholesale_min_qty: "",
+    wholesale_price: "",
+    lot_number: "",
+    expiration_date: "",
+    warranty_days: "0"
+  };
   const [productForm, setProductForm] = useState(emptyProductForm);
 
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
-    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, cl, pu, pa, pendLabels, lblNotifs] = await Promise.all([
+    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, cl, pu, pa, pendLabels, lblNotifs, prof, expList] = await Promise.all([
       window.smkon.listProducts(),
       admin ? window.smkon.listAllProducts() : window.smkon.listProducts(),
       window.smkon.listSales(),
@@ -252,13 +305,17 @@ export default function App() {
       admin ? window.smkon.listPurchases() : Promise.resolve([]),
       admin ? window.smkon.listPayables() : Promise.resolve([]),
       window.smkon.labelsListPendingItems({ status: "pending" }).catch(() => []),
-      window.smkon.labelsListNotifications(false).catch(() => [])
+      window.smkon.labelsListNotifications(false).catch(() => []),
+      window.smkon.getBusinessProfile().catch(() => null),
+      window.smkon.listExpiringProducts(30).catch(() => [])
     ]);
     setProducts(p); setAllProducts(ap); setSales(s); setCash(c);
     setCustomers(cu); setSuppliers(su); setMovements(mv);
     setCashSummary(cs); setCashMovements(cm); setCashSessions(css);
     setHeldSales(hs); setStoreSettings(ss);
     setFiscalSettings(fs); setFiscalDocuments(fd); setPayIntegrations(pi); setCloudStatus(cl);
+    if (prof) setBusinessProfile(prof);
+    setExpiringProducts(Array.isArray(expList) ? expList : []);
     setPendingLabelsCount(Array.isArray(pendLabels) ? pendLabels.reduce((sum: number, it: any) => sum + Number(it.quantity_to_print || 1), 0) : 0);
     setLabelNotifications(Array.isArray(lblNotifs) ? lblNotifs : []);
     setStoreForm({
@@ -298,6 +355,23 @@ export default function App() {
   useEffect(() => { if (authUser?.role === "admin" && page === "Configurações") loadPrinterConfiguration(); }, [authUser, page]);
   useEffect(() => { if (!notice) return; const t = setTimeout(() => setNotice(""), 4500); return () => clearTimeout(t); }, [notice]);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = themeMode;
+    try { window.localStorage.setItem(POS_THEME_KEY, themeMode); } catch {}
+  }, [themeMode]);
+
+  useEffect(() => {
+    if (!authUser) return;
+    const onGlobalCmd = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowCommandPalette((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onGlobalCmd);
+    return () => window.removeEventListener("keydown", onGlobalCmd);
+  }, [authUser]);
+
   // Derived POS calculations
   const categories = useMemo(() => {
     const set = new Set(products.map((p) => (p.category || "Geral").trim() || "Geral"));
@@ -315,20 +389,27 @@ export default function App() {
   }, [products, debouncedSearch, posCategory]);
 
   const {
+    itemsSubtotal,
     cartDiscountAmount,
     cartTotalCents,
     cartTotal,
     cartCount
   } = useMemo(() => calcCartTotals(cart, saleDiscountType, saleDiscountInput), [cart, saleDiscountType, saleDiscountInput]);
 
-  const splitSummary = useMemo(
-    () => calcSplitPayments(cartTotalCents, splitEnabled, payment, secondPayment, firstAmount),
-    [cartTotalCents, splitEnabled, payment, secondPayment, firstAmount]
+  const multiSummary = useMemo(
+    () => calcMultiPayments(cartTotalCents, multiPayments),
+    [cartTotalCents, multiPayments]
   );
 
-  const cashPaymentPortionCents = splitSummary.cashPortionCents;
-  const cashPaymentPortion = splitSummary.cashPortion;
-  const pixPaymentPortion = splitSummary.pixPortion;
+  const splitSummary = useMemo(
+    () => calcSplitPayments(cartTotalCents, splitEnabled && multiPayments.length === 0, payment, secondPayment, firstAmount),
+    [cartTotalCents, splitEnabled, multiPayments.length, payment, secondPayment, firstAmount]
+  );
+
+  const usingMulti = splitEnabled && multiPayments.length > 0;
+  const cashPaymentPortionCents = usingMulti ? multiSummary.cashPortionCents : splitSummary.cashPortionCents;
+  const cashPaymentPortion = usingMulti ? multiSummary.cashPortion : splitSummary.cashPortion;
+  const pixPaymentPortion = usingMulti ? multiSummary.pixPortion : splitSummary.pixPortion;
 
   const cashChangeState = useMemo(
     () => calcCashChange(cashPaymentPortionCents, cashReceivedInput),
@@ -338,12 +419,26 @@ export default function App() {
   const cashChangePreview = cashChangeState.changeAmount;
   const cashInsufficient = cashChangeState.insufficient;
 
+  // Atualiza automaticamente a Segunda Tela do Cliente (quando aberta)
+  useEffect(() => {
+    if (!authUser || !businessProfile.enableCustomerDisplay) return;
+    window.smkon.updateCustomerDisplay({
+      storeName: storeSettings?.store_name || "SMKON PDV",
+      items: cart.map((i) => ({ name: i.product.name, quantity: i.quantity, lineTotal: fromCents(calcLineNetCents(i)) })),
+      subtotal: itemsSubtotal,
+      discount: cartDiscountAmount,
+      total: cartTotal,
+      changeAmount: cashChangePreview
+    }).catch(() => {});
+  }, [authUser, businessProfile.enableCustomerDisplay, storeSettings?.store_name, cart, itemsSubtotal, cartDiscountAmount, cartTotal, cashChangePreview]);
+
   const anyModalOpen = !!(
     showProduct || labelProduct || showCash || showOperatorForm || pinResetTarget ||
     paymentTarget || showPurchaseForm || customerModal.open || supplierModal.open ||
     stockAdjustTarget || showCashMovementModal || cancelSaleTarget || saleDetailData ||
     purchaseDetailData || payableHistoryData || showHoldPrompt || showHeldList ||
-    pixQrModal || pointOrderModal || saleSuccessModal || auditLogsModal || showShortcutsModal
+    pixQrModal || pointOrderModal || saleSuccessModal || auditLogsModal || showShortcutsModal ||
+    showCommandPalette || supervisorPrompt
   );
 
   const handleRestorePersistedCart = useCallback((restored: {
@@ -381,6 +476,15 @@ export default function App() {
     onScan: (rawCode) => {
       const clean = sanitizeBarcode(rawCode);
       if (!clean) return;
+      if (businessProfile.enableWeightedScale) {
+        const scaleHit = matchScaleProduct(clean, products, businessProfile.scaleBarcodeMode);
+        if (scaleHit) {
+          addToCart(scaleHit.product, scaleHit.quantity);
+          if (scannerSound) playScanBeep("ok");
+          setNotice(`Balança: ${scaleHit.product.name} (${scaleHit.quantity} ${scaleHit.product.unit || "KG"})`);
+          return;
+        }
+      }
       const term = clean.toLocaleLowerCase();
       const exact = products.find((p) => (p.barcode || "").trim().toLocaleLowerCase() === term)
         || products.find((p) => (p.sku || "").trim().toLocaleLowerCase() === term);
@@ -626,11 +730,12 @@ export default function App() {
   }, [sales]);
 
   function addToCart(p: Product, qtyToAdd = 1) {
-    if (p.stock <= 0) { setNotice("Produto sem estoque disponível."); return; }
+    const isService = p.item_type === "service";
+    if (!isService && p.stock <= 0) { setNotice("Produto sem estoque disponível."); return; }
     setCart((prev) => {
       const found = prev.find((i) => i.product.id === p.id);
       const currentQty = found ? found.quantity : 0;
-      if (currentQty + qtyToAdd > p.stock) {
+      if (!isService && currentQty + qtyToAdd > p.stock) {
         setNotice(`Estoque disponível de "${p.name}": ${p.stock} un.`);
         return prev;
       }
@@ -643,12 +748,14 @@ export default function App() {
   function changeQty(id: string, delta: number) {
     setCart((prev) => prev.map((i) => {
       if (i.product.id !== id) return i;
+      const isService = i.product.item_type === "service";
       const nextQty = Math.round((i.quantity + delta) * 1000) / 1000;
-      if (delta > 0 && nextQty > i.product.stock) {
+      if (!isService && delta > 0 && nextQty > i.product.stock) {
         setNotice(`Estoque máximo atingido (${i.product.stock} un.).`);
         return i;
       }
-      const maxDisc = Math.round(i.product.price * Math.max(0, nextQty) * 100) / 100;
+      const effPrice = resolveEffectiveUnitPrice(i.product, Math.max(0, nextQty));
+      const maxDisc = Math.round(effPrice * Math.max(0, nextQty) * 100) / 100;
       return { ...i, quantity: nextQty, discountAmount: Math.min(i.discountAmount, maxDisc) };
     }).filter((i) => i.quantity > 0));
   }
@@ -665,6 +772,16 @@ export default function App() {
   function handleBarcodeOrSearchEnter() {
     let raw = search.trim();
     if (!raw) return;
+    if (businessProfile.enableWeightedScale) {
+      const scaleHit = matchScaleProduct(raw, products, businessProfile.scaleBarcodeMode);
+      if (scaleHit) {
+        addToCart(scaleHit.product, scaleHit.quantity);
+        if (scannerSound) playScanBeep("ok");
+        setSearch("");
+        setNotice(`Balança: ${scaleHit.product.name} (${scaleHit.quantity} ${scaleHit.product.unit || "KG"})`);
+        return;
+      }
+    }
     let qty = 1;
     const multMatch = raw.match(/^(\d+(?:[.,]\d+)?)[*x](.+)$/i);
     if (multMatch) {
@@ -734,12 +851,13 @@ export default function App() {
     }
   }
 
-  async function checkout(overrideMeta?: { externalId?: string; provider?: string; nsu?: string | null }) {
+  async function checkout(overrideMeta?: { externalId?: string; provider?: string; nsu?: string | null; supervisorPin?: string }) {
     if (checkoutInFlightRef.current) return;
     if (!cash) { setNotice("Abra o caixa antes de registrar vendas."); setShowCash(true); return; }
     if (!cart.length) return;
     if (cashInsufficient) { setNotice("O valor recebido em dinheiro é menor que o valor cobrado em dinheiro."); return; }
-    if (splitEnabled && !splitSummary.isValid) { setNotice("Informe um valor válido para a primeira forma de pagamento."); return; }
+    if (usingMulti && !multiSummary.isValid) { setNotice("A soma das formas de pagamento múltiplas precisa fechar exatamente o total."); return; }
+    if (splitEnabled && !usingMulti && !splitSummary.isValid) { setNotice("Informe um valor válido para a primeira forma de pagamento."); return; }
     checkoutInFlightRef.current = true;
     setBusy(true);
     try {
@@ -754,25 +872,36 @@ export default function App() {
         : (m === "PIX" && overrideMeta?.externalId ? { externalId: overrideMeta.externalId, provider: overrideMeta.provider } : {});
       const payments = cartTotalCents === 0
         ? []
-        : splitEnabled
-          ? [
-              { method: payment, amount: splitSummary.firstAmount, ...attachCardMeta(payment) },
-              { method: secondPayment, amount: splitSummary.secondAmount, ...attachCardMeta(secondPayment) }
-            ]
-          : [{ method: payment, amount: cartTotal, ...attachCardMeta(payment) }];
+        : usingMulti
+          ? multiSummary.entries.map((entry) => ({ method: entry.method, amount: entry.amount, ...attachCardMeta(entry.method) }))
+          : splitEnabled
+            ? [
+                { method: payment, amount: splitSummary.firstAmount, ...attachCardMeta(payment) },
+                { method: secondPayment, amount: splitSummary.secondAmount, ...attachCardMeta(secondPayment) }
+              ]
+            : [{ method: payment, amount: cartTotal, ...attachCardMeta(payment) }];
       const result = await window.smkon.createSale({
-        items: cart.map((i) => ({ productId: i.product.id, quantity: normalizeQty(i.quantity), unitPrice: i.product.price, discountAmount: i.discountAmount })),
+        items: cart.map((i) => ({ productId: i.product.id, quantity: normalizeQty(i.quantity), unitPrice: resolveEffectiveUnitPrice(i.product, i.quantity), discountAmount: i.discountAmount })),
         payments,
         customerId: selectedCustomerId || undefined,
         discountAmount: cartDiscountAmount,
         cashReceived: cashPaymentPortion > 0 && parsedCashReceived !== null && Number.isFinite(parsedCashReceived) ? parsedCashReceived : undefined,
         notes: saleNotes.trim() || undefined,
         total: cartTotal,
+        supervisorPin: overrideMeta?.supervisorPin,
         idempotencyKey: idempotencyKeyRef.current
       });
+      if (activeTableIdToClear) {
+        await window.smkon.setTableStatus(activeTableIdToClear, "free").catch(() => {});
+        setActiveTableIdToClear(null);
+      }
+      if (activeQuoteIdToConvert) {
+        await window.smkon.updateQuoteStatus(activeQuoteIdToConvert, "converted", result.id).catch(() => {});
+        setActiveQuoteIdToConvert(null);
+      }
       clearCartSnapshot();
       idempotencyKeyRef.current = generateIdempotencyKey();
-      setCart([]); setSplitEnabled(false); setFirstAmount(""); setCashReceivedInput("");
+      setCart([]); setSplitEnabled(false); setMultiPayments([]); setFirstAmount(""); setCashReceivedInput("");
       setSaleDiscountInput(""); setSelectedCustomerId(""); setSaleNotes(""); setEditingCartItemId(null);
       setCardBrand(""); setCardInstallments("1"); setCardNsu("");
 
@@ -796,7 +925,20 @@ export default function App() {
         }
       }
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : "Não foi possível concluir a venda.");
+      const msg = e instanceof Error ? e.message : "Não foi possível concluir a venda.";
+      if (msg.includes("PIN de autorização")) {
+        setSupervisorPrompt({
+          title: "Autorização de desconto",
+          reason: msg,
+          onAuthorize: async (pin) => {
+            setSupervisorPrompt(null);
+            checkoutInFlightRef.current = false;
+            await checkout({ ...overrideMeta, supervisorPin: pin });
+          }
+        });
+      } else {
+        setNotice(msg);
+      }
     } finally {
       checkoutInFlightRef.current = false;
       setBusy(false);
@@ -860,7 +1002,15 @@ export default function App() {
         barcode: productForm.barcode, category: productForm.category, size: productForm.size,
         color: productForm.color, ncm: productForm.ncm, cfop: productForm.cfop,
         csosn: productForm.csosn, unit: productForm.unit, origin: productForm.origin,
-        price: Number(productForm.price), cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0)
+        price: Number(productForm.price), cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0),
+        item_type: productForm.item_type,
+        image_data: productForm.image_data || null,
+        is_weighted: productForm.is_weighted ? 1 : 0,
+        wholesale_min_qty: Number(productForm.wholesale_min_qty || 0),
+        wholesale_price: productForm.wholesale_price ? Number(productForm.wholesale_price) : null,
+        lot_number: productForm.lot_number || null,
+        expiration_date: productForm.expiration_date || null,
+        warranty_days: Number(productForm.warranty_days || 0)
       });
       setShowProduct(false); setEditingProductId(null); setProductForm(emptyProductForm);
       await refresh(); setNotice("Produto salvo e operação auditada.");
@@ -875,7 +1025,15 @@ export default function App() {
       color: product.color || "", ncm: product.ncm || "61091000",
       cfop: product.cfop || "5102", csosn: product.csosn || "102",
       unit: product.unit || "UN", origin: product.origin || "0",
-      price: String(product.price), cost: String(product.cost), stock: String(product.stock)
+      price: String(product.price), cost: String(product.cost), stock: String(product.stock),
+      item_type: product.item_type || "product",
+      image_data: product.image_data || "",
+      is_weighted: product.is_weighted === 1,
+      wholesale_min_qty: product.wholesale_min_qty ? String(product.wholesale_min_qty) : "",
+      wholesale_price: product.wholesale_price ? String(product.wholesale_price) : "",
+      lot_number: product.lot_number || "",
+      expiration_date: product.expiration_date || "",
+      warranty_days: String(product.warranty_days || 0)
     } : emptyProductForm);
     setShowProduct(true);
   }
@@ -887,15 +1045,27 @@ export default function App() {
     catch (e) { setNotice(e instanceof Error ? e.message : "Não foi possível alterar o produto."); }
   }
 
-  async function confirmCancelSale(reason: string) {
+  async function confirmCancelSale(reason: string, supervisorPin?: string) {
     if (!cancelSaleTarget) return;
     try {
-      const result = await window.smkon.cancelSale(cancelSaleTarget.id, reason);
+      const result = await window.smkon.cancelSale(cancelSaleTarget.id, reason, supervisorPin);
       setCancelSaleTarget(null);
       await refresh();
       setNotice(`Venda #${result.saleNumber} cancelada. Estoque restaurado e operação auditada.`);
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : "Não foi possível cancelar a venda.");
+      const msg = e instanceof Error ? e.message : "Não foi possível cancelar a venda.";
+      if (msg.includes("PIN de um Gerente")) {
+        setSupervisorPrompt({
+          title: "Autorizar cancelamento",
+          reason: msg,
+          onAuthorize: async (pin) => {
+            setSupervisorPrompt(null);
+            await confirmCancelSale(reason, pin);
+          }
+        });
+      } else {
+        setNotice(msg);
+      }
     }
   }
 
@@ -1080,6 +1250,10 @@ export default function App() {
       items: [
         { name: "Visão geral", icon: LayoutDashboard },
         { name: "Frente de caixa", icon: ShoppingCart },
+        ...(businessProfile.enableTablesComandas ? [{ name: "Mesas & Comandas", icon: Utensils }] : []),
+        ...(businessProfile.enableServiceOrders ? [{ name: "Ordens de Serviço", icon: Wrench }] : []),
+        ...(businessProfile.enableQuotes ? [{ name: "Orçamentos", icon: FileText }] : []),
+        ...(businessProfile.enableReceivablesFiado ? [{ name: "Crediário / Receber", icon: Receipt }] : []),
         { name: "Vendas", icon: ClipboardList },
         { name: "Trocas", icon: RotateCcw },
         { name: "Tarefas", icon: CheckCircle2 },
@@ -1101,6 +1275,8 @@ export default function App() {
     {
       label: "Inteligência & Gestão",
       items: [
+        { name: "DRE & Despesas", icon: DollarSign },
+        { name: "Universal & Licença", icon: Sliders },
         { name: "Autopilot", icon: Sparkles },
         { name: "Inteligência", icon: ChartNoAxesCombined },
         { name: "Precificação", icon: DollarSign },
@@ -1154,11 +1330,11 @@ export default function App() {
     );
   }
 
-  const operatorAllowed = new Set(["Visão geral", "Frente de caixa", "Clientes", "Vendas", "Trocas", "Tarefas", "Produtos", "Etiquetas", "Inventário", "Comissões", "Autopilot", "Notas Fiscais"]);
+  const operatorAllowed = new Set(["Visão geral", "Frente de caixa", "Mesas & Comandas", "Ordens de Serviço", "Orçamentos", "Crediário / Receber", "Clientes", "Vendas", "Trocas", "Tarefas", "Produtos", "Etiquetas", "Inventário", "Comissões", "Autopilot", "Notas Fiscais"]);
   const managerAllowed = new Set([
-    "Visão geral", "Frente de caixa", "Vendas", "Trocas", "Tarefas", "Notas Fiscais",
+    "Visão geral", "Frente de caixa", "Mesas & Comandas", "Ordens de Serviço", "Orçamentos", "Crediário / Receber", "Vendas", "Trocas", "Tarefas", "Notas Fiscais",
     "Produtos", "Etiquetas", "Estoque", "Inventário", "Compras", "Clientes", "Fornecedores",
-    "Autopilot", "Inteligência", "Precificação", "Comissões", "Auditoria", "Relatórios"
+    "DRE & Despesas", "Universal & Licença", "Autopilot", "Inteligência", "Precificação", "Comissões", "Auditoria", "Relatórios"
   ]);
   const visibleGroups = navGroups
     .map((group) => ({
@@ -1185,11 +1361,14 @@ export default function App() {
   const quickCashBills = useMemo(() => calcQuickCashBills(cashPaymentPortionCents), [cashPaymentPortionCents]);
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
           <BrandMark className="brand-logo" />
-          <div><b>{storeSettings?.store_name || "SMKON"}</b><span>PDV · RETAIL SYSTEM</span></div>
+          {!sidebarCollapsed && <div><b>{storeSettings?.store_name || "SMKON"}</b><span>PDV · UNIVERSAL</span></div>}
+          <button type="button" className="icon-btn sidebar-toggle-btn" onClick={() => setSidebarCollapsed((c) => !c)} title={sidebarCollapsed ? "Expandir menu" : "Recolher menu"}>
+            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button>
         </div>
         <div className="store-chip">
           <Store size={16} />
@@ -1241,6 +1420,34 @@ export default function App() {
         <header className="topbar">
           <div><span className="eyebrow">OPERAÇÃO COMERCIAL</span><h1>{page}</h1></div>
           <div className="top-actions">
+            <button type="button" className="secondary cmd-trigger-btn" onClick={() => setShowCommandPalette(true)} title="Busca rápida de comandos e produtos (Ctrl+K)">
+              <Command size={14} /> <span>Buscar</span> <kbd>Ctrl+K</kbd>
+            </button>
+            {businessProfile.enableCustomerDisplay && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="Abrir Segunda Tela do Cliente"
+                onClick={() => window.smkon.openCustomerDisplay({
+                  storeName: storeSettings?.store_name || "SMKON PDV",
+                  items: cart.map((i) => ({ name: i.product.name, quantity: i.quantity, lineTotal: fromCents(calcLineNetCents(i)) })),
+                  subtotal: itemsSubtotal,
+                  discount: cartDiscountAmount,
+                  total: cartTotal,
+                  changeAmount: cashChangePreview
+                }).then(() => setNotice("Segunda Tela do Cliente aberta.")).catch((e) => setNotice(e.message))}
+              >
+                <Monitor size={17} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              title={`Alternar tema (Atual: ${themeMode === "dark" ? "Escuro" : themeMode === "contrast" ? "Alto Contraste" : "Claro"})`}
+              onClick={() => setThemeMode((t) => t === "light" ? "dark" : t === "dark" ? "contrast" : "light")}
+            >
+              {themeMode === "dark" ? <Moon size={17} /> : themeMode === "contrast" ? <Contrast size={17} /> : <Sun size={17} />}
+            </button>
             <button type="button" className="secondary" onClick={() => handleOpenCashDrawer("Abertura manual via barra superior")} title="Enviar pulso ESC/POS para abrir a gaveta de dinheiro">
               <Wallet size={15} /> Abrir gaveta
             </button>
@@ -1278,6 +1485,12 @@ export default function App() {
                       <b>{labelNotifications[0]?.title || "Etiquetas pendentes de impressão"}</b>
                       <span>{labelNotifications[0]?.message || `Existem ${pendingLabelsCount} etiqueta(s) pendente(s) aguardando impressão.`}</span>
                     </div>
+                    <ArrowRight size={16} />
+                  </button>
+                )}
+                {businessProfile.enableLotsExpiry && expiringProducts.length > 0 && (
+                  <button type="button" className="alert-card" onClick={() => setPage("Produtos")}>
+                    <div><b>{expiringProducts.length} item(ns) próximos do vencimento</b><span>Lotes vencendo nos próximos 30 dias</span></div>
                     <ArrowRight size={16} />
                   </button>
                 )}
@@ -1365,12 +1578,25 @@ export default function App() {
               <div className="section-head">
                 <div><h2>Selecionar produtos</h2><p>Busque pelo nome, SKU ou bipe com leitor (suporta <code>QTD*Código</code>).</p></div>
                 <div className="pos-head-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      const next = posDensity === "touch" ? "dense" : "touch";
+                      setPosDensity(next);
+                      try { window.localStorage.setItem(POS_DENSITY_KEY, next); } catch {}
+                    }}
+                    title="Alternar entre Modo Touch (cards) e Modo Denso (lista rápida)"
+                  >
+                    {posDensity === "touch" ? <List size={15} /> : <LayoutGrid size={15} />}
+                    {posDensity === "touch" ? "Lista densa" : "Cards touch"}
+                  </button>
                   {heldSales.length > 0 && (
                     <button className="secondary" onClick={() => setShowHeldList(true)}>
                       <PauseCircle size={15} /> Em espera ({heldSales.length})
                     </button>
                   )}
-                  <span className="count-pill">{filteredPosProducts.length} produtos</span>
+                  <span className="count-pill">{filteredPosProducts.length} itens</span>
                 </div>
               </div>
               <div className="shortcut-bar">
@@ -1414,21 +1640,35 @@ export default function App() {
                   </button>
                 ))}
               </div>
-              <div className="product-grid">
-                {filteredPosProducts.map((p) => (
-                  <button key={p.id} className="product-card" onClick={() => addToCart(p)} disabled={p.stock <= 0}>
-                    <div className="product-card-top">
-                      <div className="product-icon"><Barcode size={20} /></div>
-                      {(p.size || p.color) && <span className="variant-chip">{[p.size, p.color].filter(Boolean).join(" · ")}</span>}
-                    </div>
-                    <b>{p.name}</b>
-                    <span>{p.sku}</span>
-                    <div>
-                      <strong>{money(p.price)}</strong>
-                      <small className={p.stock <= lowStockThreshold ? "warning" : ""}>{p.stock} un.</small>
-                    </div>
-                  </button>
-                ))}
+              <div className={`product-grid ${posDensity === "dense" ? "dense-mode" : ""}`}>
+                {filteredPosProducts.map((p) => {
+                  const isService = p.item_type === "service";
+                  const outOfStock = !isService && p.stock <= 0;
+                  return (
+                    <button key={p.id} className="product-card" onClick={() => addToCart(p)} disabled={outOfStock}>
+                      <div className="product-card-top">
+                        {businessProfile.enableProductPhotos && p.image_data ? (
+                          <img src={p.image_data} alt={p.name} className="product-thumb" />
+                        ) : (
+                          <div className="product-icon"><Barcode size={20} /></div>
+                        )}
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          {isService && <span className="variant-chip">Serviço</span>}
+                          {p.item_type === "kit" && <span className="variant-chip">Kit</span>}
+                          {(p.size || p.color) && <span className="variant-chip">{[p.size, p.color].filter(Boolean).join(" · ")}</span>}
+                        </div>
+                      </div>
+                      <b>{p.name}</b>
+                      <span>{p.sku}{p.wholesale_min_qty && p.wholesale_price ? ` · Atac. ${p.wholesale_min_qty}+: ${money(p.wholesale_price)}` : ""}</span>
+                      <div>
+                        <strong>{money(p.price)}</strong>
+                        <small className={!isService && p.stock <= lowStockThreshold ? "warning" : ""}>
+                          {isService ? "Serviço" : `${p.stock} ${p.unit || "un."}`}
+                        </small>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -1436,6 +1676,27 @@ export default function App() {
               <div className="cart-title">
                 <div><h2>Venda atual</h2><p>{cartCount} item(ns)</p></div>
                 <div className="actions-cell">
+                  {businessProfile.enableQuotes && (
+                    <button
+                      className="icon-btn"
+                      disabled={!cart.length}
+                      onClick={async () => {
+                        const cust = customers.find((c) => c.id === selectedCustomerId);
+                        const saved = await window.smkon.saveQuote({
+                          customerId: cust?.id,
+                          customerName: cust?.name || "Cliente avulso",
+                          customerPhone: cust?.phone || undefined,
+                          items: cart.map((i) => ({ productId: i.product.id, productName: i.product.name, sku: i.product.sku, quantity: i.quantity, unitPrice: resolveEffectiveUnitPrice(i.product, i.quantity), discountAmount: i.discountAmount })),
+                          discountAmount: cartDiscountAmount,
+                          notes: saleNotes || undefined
+                        });
+                        setNotice(`Orçamento #${saved.number} salvo! Acesse em Orçamentos.`);
+                      }}
+                      title="Salvar carrinho como Orçamento / Pré-Venda"
+                    >
+                      <FileText size={16} />
+                    </button>
+                  )}
                   <button className="icon-btn" disabled={!cart.length} onClick={() => setShowHoldPrompt(true)} title="Pausar venda (F9)"><PauseCircle size={17} /></button>
                   <button
                     className="icon-btn"
@@ -1465,14 +1726,16 @@ export default function App() {
 
               <div className="cart-items">
                 {cart.length === 0 ? <Empty text="Adicione produtos para iniciar a venda." /> : cart.map((i) => {
-                  const gross = fromCents(calcLineGrossCents(i.product.price, i.quantity));
+                  const activeUnit = resolveEffectiveUnitPrice(i.product, i.quantity);
+                  const wholesaleApplied = activeUnit !== i.product.price;
+                  const gross = fromCents(calcLineGrossCents(activeUnit, i.quantity));
                   const net = fromCents(calcLineNetCents(i));
                   const isEditingDisc = editingCartItemId === i.product.id;
                   return (
                     <div className="cart-row" key={i.product.id}>
                       <div className="cart-product">
-                        <b>{i.product.name}</b>
-                        <span>{money(i.product.price)} / un.{(i.product.size || i.product.color) ? ` · ${[i.product.size, i.product.color].filter(Boolean).join("/")}` : ""}</span>
+                        <b>{i.product.name} {wholesaleApplied && <span className="pill pill-ok" style={{ padding: "1px 6px", fontSize: 10 }}>Atacado</span>}</b>
+                        <span>{money(activeUnit)} / {i.product.unit || "un."}{(i.product.size || i.product.color) ? ` · ${[i.product.size, i.product.color].filter(Boolean).join("/")}` : ""}</span>
                         <div className="qty">
                           <button onClick={() => changeQty(i.product.id, -1)}>−</button>
                           <b>{i.quantity}</b>
@@ -1528,13 +1791,13 @@ export default function App() {
                 </div>
 
                 <div className="payment-methods-grid">
-                  {PAYMENT_METHODS.map((m, idx) => (
+                  {(businessProfile.enableReceivablesFiado ? [...PAYMENT_METHODS, "Crediário"] : [...PAYMENT_METHODS]).map((m, idx) => (
                     <button
                       key={m}
                       type="button"
                       className={`pay-pill ${payment === m ? "active" : ""}`}
                       onClick={() => { setPayment(m); if (m !== "Dinheiro" && !splitEnabled) setCashReceivedInput(""); }}
-                      title={`Alt+${idx + 1}`}
+                      title={idx < 4 ? `Alt+${idx + 1}` : m}
                     >
                       {m}
                     </button>
@@ -1542,23 +1805,70 @@ export default function App() {
                 </div>
 
                 <label className="split-toggle">
-                  <input type="checkbox" checked={splitEnabled} onChange={(e) => setSplitEnabled(e.target.checked)} />
-                  Dividir pagamento em duas formas
+                  <input
+                    type="checkbox"
+                    checked={splitEnabled}
+                    onChange={(e) => {
+                      const on = e.target.checked;
+                      setSplitEnabled(on);
+                      if (on) {
+                        const half = (cartTotal / 2).toFixed(2);
+                        const rest = Math.max(0, cartTotal - Number(half)).toFixed(2);
+                        setMultiPayments([
+                          { id: "p1", method: payment, amountInput: half },
+                          { id: "p2", method: payment === "Dinheiro" ? "PIX" : "Dinheiro", amountInput: rest }
+                        ]);
+                      } else {
+                        setMultiPayments([]);
+                      }
+                    }}
+                  />
+                  Pagamento múltiplo (2, 3 ou mais formas)
                 </label>
 
-                {splitEnabled && (
+                {usingMulti && (
                   <div className="split-fields">
-                    <label>
-                      Valor em {payment} (R$)
-                      <input type="number" min="0.01" step="0.01" max={cartTotal} value={firstAmount} onChange={(e) => setFirstAmount(e.target.value)} placeholder="Ex.: 50,00" />
-                    </label>
-                    <label>
-                      Segunda forma
-                      <select value={secondPayment} onChange={(e) => setSecondPayment(e.target.value)}>
-                        <option>Dinheiro</option><option>PIX</option><option>Débito</option><option>Crédito</option>
-                      </select>
-                    </label>
-                    <div className="change-line"><span>Restante</span><b>{money(splitSummary.secondAmount)}</b></div>
+                    {multiPayments.map((entry, idx) => (
+                      <div key={entry.id} style={{ display: "grid", gridTemplateColumns: "1fr 110px 28px", gap: 6, alignItems: "center" }}>
+                        <select
+                          value={entry.method}
+                          onChange={(e) => setMultiPayments((prev) => prev.map((it, i) => i === idx ? { ...it, method: e.target.value } : it))}
+                        >
+                          {ALL_PAYMENT_METHODS.map((m) => <option key={m} value={m}>{m}</option>)}
+                        </select>
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          value={entry.amountInput}
+                          onChange={(e) => setMultiPayments((prev) => prev.map((it, i) => i === idx ? { ...it, amountInput: e.target.value } : it))}
+                          placeholder="0,00"
+                        />
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 28, height: 28 }}
+                          disabled={multiPayments.length <= 2}
+                          onClick={() => setMultiPayments((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="text-btn"
+                        onClick={() => setMultiPayments((prev) => [...prev, { id: `p${Date.now()}`, method: "PIX", amountInput: multiSummary.remainingAmount.toFixed(2) }])}
+                      >
+                        <PlusCircle size={13} style={{ verticalAlign: "middle" }} /> Adicionar forma
+                      </button>
+                      <span className={`change-line ${multiSummary.remainingCents > 0 || multiSummary.overpaidCents > 0 ? "warning" : ""}`}>
+                        {multiSummary.overpaidCents > 0
+                          ? <>Excedente <b>{money(multiSummary.overpaidAmount)}</b></>
+                          : <>Restante <b>{money(multiSummary.remainingAmount)}</b></>}
+                      </span>
+                    </div>
                   </div>
                 )}
 
@@ -1644,7 +1954,7 @@ export default function App() {
 
                 <button
                   className="primary checkout"
-                  disabled={!cart.length || busy || cashInsufficient || (splitEnabled && !splitSummary.isValid)}
+                  disabled={!cart.length || busy || cashInsufficient || (usingMulti ? !multiSummary.isValid : (splitEnabled && !splitSummary.isValid))}
                   onClick={() => checkout()}
                 >
                   <CreditCard size={18} />{busy ? "Processando..." : "Finalizar venda (F4)"}
@@ -2203,6 +2513,126 @@ export default function App() {
             </div>
           </section>
         )}
+        {page === "Mesas & Comandas" && (
+          <ErrorBoundary scope="Mesas & Comandas">
+            <Suspense fallback={<div className="content"><p className="muted">Carregando mesas...</p></div>}>
+              <TablesComandasView
+                products={products}
+                onNotify={setNotice}
+                onSendTableToPos={(table: PosTableRecord) => {
+                  const mapped: CartItem[] = [];
+                  for (const item of table.items) {
+                    const prod = products.find((p) => p.id === item.product_id);
+                    if (!prod) continue;
+                    const existing = mapped.find((m) => m.product.id === prod.id);
+                    if (existing) existing.quantity = normalizeQty(existing.quantity + item.quantity);
+                    else mapped.push({ product: prod, quantity: item.quantity, discountAmount: 0 });
+                  }
+                  if (!mapped.length) { setNotice("Nenhum produto ativo encontrado nesta mesa."); return; }
+                  setCart(mapped);
+                  setSaleNotes(`Fechamento ${table.label}${table.customer_name ? ` · ${table.customer_name}` : ""}`);
+                  setActiveTableIdToClear(table.id);
+                  idempotencyKeyRef.current = generateIdempotencyKey();
+                  setPage("Frente de caixa");
+                  setNotice(`${table.label} carregada no caixa para fechamento.`);
+                }}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {page === "Ordens de Serviço" && (
+          <ErrorBoundary scope="Ordens de Serviço">
+            <Suspense fallback={<div className="content"><p className="muted">Carregando OS...</p></div>}>
+              <ServiceOrdersView
+                customers={customers}
+                onNotify={setNotice}
+                onBillServiceOrder={async (os: ServiceOrderRecord) => {
+                  const sku = `OS-${os.number}`;
+                  let prod = products.find((p) => p.sku === sku);
+                  if (!prod) {
+                    prod = await window.smkon.saveProduct({
+                      name: `OS #${os.number} · ${os.device_label}`,
+                      sku,
+                      category: "Serviços",
+                      price: os.total_amount,
+                      cost: 0,
+                      stock: 0,
+                      unit: "SV",
+                      item_type: "service",
+                      warranty_days: os.warranty_days
+                    });
+                    await refresh();
+                  }
+                  setCart([{ product: prod, quantity: 1, discountAmount: 0 }]);
+                  if (os.customer_id) setSelectedCustomerId(os.customer_id);
+                  setSaleNotes(`Faturamento OS #${os.number} · ${os.device_label}`);
+                  idempotencyKeyRef.current = generateIdempotencyKey();
+                  setPage("Frente de caixa");
+                  setNotice(`OS #${os.number} enviada ao caixa!`);
+                }}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {page === "Crediário / Receber" && (
+          <ErrorBoundary scope="Crediário">
+            <Suspense fallback={<div className="content"><p className="muted">Carregando crediário...</p></div>}>
+              <ReceivablesFiadoView customers={customers} onNotify={setNotice} />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {page === "Orçamentos" && (
+          <ErrorBoundary scope="Orçamentos">
+            <Suspense fallback={<div className="content"><p className="muted">Carregando orçamentos...</p></div>}>
+              <QuotesView
+                onNotify={setNotice}
+                onConvertQuoteToPos={(q: QuoteRecord) => {
+                  const items = JSON.parse(q.items_json || "[]") as Array<{ productId: string; quantity: number; discountAmount?: number }>;
+                  const restored: CartItem[] = [];
+                  for (const line of items) {
+                    const prod = products.find((p) => p.id === line.productId);
+                    if (!prod) continue;
+                    restored.push({ product: prod, quantity: Number(line.quantity) || 1, discountAmount: Number(line.discountAmount || 0) });
+                  }
+                  if (!restored.length) { setNotice("Os itens deste orçamento não estão ativos no catálogo."); return; }
+                  setCart(restored);
+                  setSelectedCustomerId(q.customer_id || "");
+                  setSaleDiscountType("value");
+                  setSaleDiscountInput(q.discount_amount > 0 ? String(q.discount_amount) : "");
+                  setSaleNotes(`Orçamento #${q.number}${q.notes ? ` · ${q.notes}` : ""}`);
+                  setActiveQuoteIdToConvert(q.id);
+                  idempotencyKeyRef.current = generateIdempotencyKey();
+                  setPage("Frente de caixa");
+                  setNotice(`Orçamento #${q.number} carregado no caixa!`);
+                }}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {page === "DRE & Despesas" && (
+          <ErrorBoundary scope="DRE & Despesas">
+            <Suspense fallback={<div className="content"><p className="muted">Carregando DRE...</p></div>}>
+              <DreExpensesView onNotify={setNotice} />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {page === "Universal & Licença" && (
+          <ErrorBoundary scope="Central Universal">
+            <Suspense fallback={<div className="content"><p className="muted">Carregando Central Universal...</p></div>}>
+              <UniversalControlView
+                profile={businessProfile}
+                onProfileChange={setBusinessProfile}
+                onRefreshAll={refresh}
+                onNotify={setNotice}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
       </main>
 
       {customerModal.open && (
@@ -2344,6 +2774,7 @@ export default function App() {
       {saleSuccessModal && (
         <SaleSuccessModal
           result={saleSuccessModal}
+          storeName={storeSettings?.store_name}
           fiscalDoc={saleSuccessModal.fiscalDoc}
           fiscalBusy={fiscalBusy}
           onEmitNfce={async () => {
@@ -2445,7 +2876,42 @@ export default function App() {
               <label>NCM (8 dígitos · Fiscal)<input maxLength={8} value={productForm.ncm} onChange={(e) => setProductForm({ ...productForm, ncm: e.target.value.replace(/\D/g, "") })} placeholder="61091000" /></label>
               <label>CFOP (4 dígitos · Fiscal)<input maxLength={4} value={productForm.cfop} onChange={(e) => setProductForm({ ...productForm, cfop: e.target.value.replace(/\D/g, "") })} placeholder="5102" /></label>
               <label>CSOSN / CST<input maxLength={3} value={productForm.csosn} onChange={(e) => setProductForm({ ...productForm, csosn: e.target.value.replace(/\D/g, "") })} placeholder="102" /></label>
-              <label>Unidade<input maxLength={6} value={productForm.unit} onChange={(e) => setProductForm({ ...productForm, unit: e.target.value.toUpperCase() })} placeholder="UN" /></label>
+              <label>Unidade<input maxLength={6} value={productForm.unit} onChange={(e) => setProductForm({ ...productForm, unit: e.target.value.toUpperCase() })} placeholder="UN / KG / L / M / SV" /></label>
+              <label>Tipo de item (Universal)
+                <select value={productForm.item_type} onChange={(e) => setProductForm({ ...productForm, item_type: e.target.value as "product" | "service" | "kit" })}>
+                  <option value="product">Produto físico (controla estoque)</option>
+                  <option value="service">Serviço / Mão de obra (sem estoque)</option>
+                  <option value="kit">Kit / Combo</option>
+                </select>
+              </label>
+              <label>Qtd. mínima Atacarejo (opcional)
+                <input type="number" min="0" step="1" value={productForm.wholesale_min_qty} onChange={(e) => setProductForm({ ...productForm, wholesale_min_qty: e.target.value })} placeholder="Ex.: 6" />
+              </label>
+              <label>Preço Atacarejo (R$)
+                <input type="number" min="0" step="0.01" value={productForm.wholesale_price} onChange={(e) => setProductForm({ ...productForm, wholesale_price: e.target.value })} placeholder="Ex.: 4,20" />
+              </label>
+              <label>Lote (opcional)
+                <input value={productForm.lot_number} onChange={(e) => setProductForm({ ...productForm, lot_number: e.target.value })} placeholder="Lote fabricante" />
+              </label>
+              <label>Validade (opcional)
+                <input type="date" value={productForm.expiration_date} onChange={(e) => setProductForm({ ...productForm, expiration_date: e.target.value })} />
+              </label>
+              <label>Garantia (dias)
+                <input type="number" min="0" value={productForm.warranty_days} onChange={(e) => setProductForm({ ...productForm, warranty_days: e.target.value })} />
+              </label>
+              <label className="full-field">Foto do produto (opcional · exibida no caixa)
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => setProductForm((prev) => ({ ...prev, image_data: String(reader.result || "") }));
+                    reader.readAsDataURL(file);
+                  }}
+                />
+              </label>
             </div>
             <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setShowProduct(false); setEditingProductId(null); }}>Cancelar</button><button className="primary">Salvar produto</button></div>
           </form>
@@ -2476,7 +2942,7 @@ export default function App() {
       {showCash && (
         <div className="modal-backdrop">
           <div className="modal small-modal">
-            <div className="modal-head"><div><h2>{cash ? "Fechar caixa" : "Abrir caixa"}</h2><p>{cash ? `Esperado em dinheiro: ${money(cashSummary?.expected_amount ?? cash.opening_amount)}` : "Informe o valor inicial em dinheiro."}</p></div><button className="icon-btn" onClick={() => setShowCash(false)}><X /></button></div>
+            <div className="modal-head"><div><h2>{cash ? "Fechar caixa" : "Abrir caixa"}</h2><p>{cash ? (businessProfile.enableBlindCashClose ? "Fechamento cego ativo: informe o valor contado em dinheiro." : `Esperado em dinheiro: ${money(cashSummary?.expected_amount ?? cash.opening_amount)}`) : "Informe o valor inicial em dinheiro."}</p></div><button className="icon-btn" onClick={() => setShowCash(false)}><X /></button></div>
             <label>{cash ? "Valor contado (R$)" : "Fundo de caixa (R$)"}<input autoFocus type="number" min="0" step="0.01" value={cashAmount} onChange={(e) => setCashAmount(e.target.value)} /></label>
             <div className="modal-actions"><button className="secondary" onClick={() => setShowCash(false)}>Cancelar</button><button className="primary" onClick={toggleCash}>{cash ? "Fechar caixa" : "Abrir caixa"}</button></div>
           </div>
@@ -2484,6 +2950,31 @@ export default function App() {
       )}
 
       {showShortcutsModal && <ShortcutsHelpModal onClose={() => setShowShortcutsModal(false)} />}
+
+      {supervisorPrompt && (
+        <SupervisorPinModal
+          title={supervisorPrompt.title}
+          reason={supervisorPrompt.reason}
+          onClose={() => setSupervisorPrompt(null)}
+          onAuthorize={supervisorPrompt.onAuthorize}
+        />
+      )}
+
+      <CommandPalette
+        open={showCommandPalette}
+        onClose={() => setShowCommandPalette(false)}
+        pages={visibleGroups.flatMap((g) => g.items.map((i) => i.name))}
+        products={products}
+        customers={customers}
+        onNavigate={setPage}
+        onAddProduct={(prod) => addToCart(prod, 1)}
+        quickActions={[
+          { id: "pos", label: "Ir para Frente de Caixa", hint: "Atendimento", run: () => setPage("Frente de caixa") },
+          { id: "theme", label: "Alternar Tema (Claro / Escuro / Contraste)", hint: "Visual", run: () => setThemeMode((t) => t === "light" ? "dark" : t === "dark" ? "contrast" : "light") },
+          { id: "shortcuts", label: "Ver Mapa de Atalhos do Caixa", hint: "F1", run: () => setShowShortcutsModal(true) },
+          { id: "universal", label: "Configurar Perfil do Negócio / Importar CSV e XML", hint: "Universal", run: () => setPage("Universal & Licença") }
+        ]}
+      />
 
       {page !== "Frente de caixa" && (
         <Suspense fallback={null}>

@@ -15,6 +15,16 @@ export type Product = {
   cost: number;
   stock: number;
   active: number;
+  item_type?: "product" | "service" | "kit";
+  image_data?: string | null;
+  is_weighted?: number;
+  wholesale_min_qty?: number;
+  wholesale_price?: number | null;
+  lot_number?: string | null;
+  expiration_date?: string | null;
+  track_serial?: number;
+  warranty_days?: number;
+  kitchen_sector?: string | null;
 };
 
 export type Sale = {
@@ -85,6 +95,7 @@ export type Customer = {
   document: string | null;
   phone: string | null;
   email: string | null;
+  credit_limit?: number;
   sales_count?: number;
   total_spent?: number;
 };
@@ -236,4 +247,131 @@ export type SyncOutboxItem = {
   last_error: string | null;
   occurred_at: string;
   synced_at: string | null;
+};
+
+export type BusinessSegment = "retail" | "market" | "fashion" | "food" | "service" | "wholesale" | "all";
+
+export type UniversalFeatureFlags = {
+  segment: BusinessSegment;
+  enableWeightedScale: boolean;
+  scaleBarcodeMode: "weight" | "price";
+  enableLotsExpiry: boolean;
+  enableWholesalePricing: boolean;
+  enableVariantsMatrix: boolean;
+  enableTablesComandas: boolean;
+  tableServiceFeePercent: number;
+  enableServiceOrders: boolean;
+  enableServicesCatalog: boolean;
+  enableKitsCombos: boolean;
+  enableReceivablesFiado: boolean;
+  enableQuotes: boolean;
+  enableBlindCashClose: boolean;
+  enableAutoBackupOnClose: boolean;
+  enableProductPhotos: boolean;
+  enableCustomerDisplay: boolean;
+};
+
+export type CustomerReceivable = {
+  id: string;
+  customer_id: string;
+  customer_name: string;
+  customer_phone?: string | null;
+  credit_limit?: number;
+  sale_id: string | null;
+  sale_number: number | null;
+  description: string;
+  due_date: string;
+  total_amount: number;
+  paid_amount: number;
+  balance: number;
+  status: "open" | "partial" | "paid" | "cancelled";
+  created_at: string;
+};
+
+export type QuoteRecord = {
+  id: string;
+  number: number;
+  customer_id: string | null;
+  customer_name: string | null;
+  customer_phone: string | null;
+  items_json: string;
+  subtotal: number;
+  discount_amount: number;
+  total: number;
+  valid_until: string;
+  status: "open" | "approved" | "converted" | "expired" | "cancelled";
+  notes: string | null;
+  created_at: string;
+};
+
+export type PosTableRecord = {
+  id: string;
+  number: number;
+  label: string;
+  capacity: number;
+  status: "free" | "occupied" | "bill_requested";
+  customer_name: string | null;
+  waiter_name: string | null;
+  opened_at: string | null;
+  subtotal: number;
+  items: Array<{
+    id: string;
+    table_id: string;
+    product_id: string;
+    product_name: string;
+    unit_price: number;
+    quantity: number;
+    notes: string | null;
+    kitchen_status: "pending" | "preparing" | "ready" | "served";
+    created_at: string;
+  }>;
+};
+
+export type ServiceOrderRecord = {
+  id: string;
+  number: number;
+  customer_id: string | null;
+  customer_name: string;
+  customer_phone: string | null;
+  device_label: string;
+  serial_imei: string | null;
+  reported_issue: string;
+  technical_notes: string | null;
+  items_json: string;
+  labor_amount: number;
+  parts_amount: number;
+  discount_amount: number;
+  total_amount: number;
+  warranty_days: number;
+  status: "open" | "in_progress" | "waiting_parts" | "ready" | "delivered" | "cancelled";
+  technician_name: string | null;
+  created_at: string;
+};
+
+export type DreReport = {
+  fromDate: string;
+  toDate: string;
+  salesCount: number;
+  grossRevenue: number;
+  discounts: number;
+  netRevenue: number;
+  cmv: number;
+  grossProfit: number;
+  cardFees: number;
+  operatingExpenses: number;
+  netProfit: number;
+  netMarginPct: number;
+  expensesByCategory: Array<{ category: string; total: number }>;
+};
+
+export type LicenseState = {
+  deviceFingerprint: string;
+  licenseId: string | null;
+  expiresAt: string | null;
+  valid: boolean;
+  status: "active" | "grace_period" | "expired" | "revoked" | "unlicensed";
+  plan: "lifetime" | "monthly" | null;
+  canOperatePos: boolean;
+  daysRemaining: number | null;
+  message: string;
 };

@@ -23,7 +23,8 @@ export function CustomerModal({
       name: String(data.get("name") || ""),
       document: String(data.get("document") || ""),
       phone: String(data.get("phone") || ""),
-      email: String(data.get("email") || "")
+      email: String(data.get("email") || ""),
+      credit_limit: Number(String(data.get("credit_limit") || "0").replace(",", ".")) || 0
     });
     onSaved(saved);
   };
@@ -50,9 +51,13 @@ export function CustomerModal({
             Telefone / WhatsApp
             <input name="phone" maxLength={24} defaultValue={initial?.phone || ""} placeholder="(11) 99999-9999" />
           </label>
-          <label className="full-field">
+          <label>
             E-mail
             <input name="email" type="email" maxLength={160} defaultValue={initial?.email || ""} placeholder="cliente@email.com" />
+          </label>
+          <label>
+            Limite de Crediário / Fiado (R$)
+            <input name="credit_limit" type="number" min="0" step="0.01" defaultValue={initial?.credit_limit || 0} placeholder="0 = sem limite" />
           </label>
         </div>
         <div className="modal-actions">
@@ -571,6 +576,7 @@ export function PointOrderModal({
 
 export function SaleSuccessModal({
   result,
+  storeName,
   fiscalDoc,
   fiscalBusy,
   onEmitNfce,
@@ -579,6 +585,7 @@ export function SaleSuccessModal({
   onPrint
 }: {
   result: { id: string; number: number; total: number; changeAmount?: number };
+  storeName?: string;
   fiscalDoc?: FiscalDocument | null;
   fiscalBusy?: boolean;
   onEmitNfce?: () => void;
@@ -586,6 +593,40 @@ export function SaleSuccessModal({
   onClose: () => void;
   onPrint: () => void;
 }) {
+  const shareWhatsAppReceipt = () => {
+    const msg = [
+      `*${storeName || "SMKON PDV"}*`,
+      `Comprovante de compra · Venda #${result.number}`,
+      `Total pago: *${money(result.total)}*`,
+      Number(result.changeAmount || 0) > 0 ? `Troco: ${money(result.changeAmount || 0)}` : "",
+      "Obrigado pela preferência!"
+    ].filter(Boolean).join("\n");
+    window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
+  };
+
+  const printGiftReceipt = () => {
+    const win = window.open("", "_blank", "width=340,height=480");
+    if (!win) return;
+    win.document.write(`<!doctype html><html><head><title>Vale-Troca #${result.number}</title><style>
+      body{font-family:monospace;padding:14px;text-align:center}
+      h2{margin:0 0 6px;font-size:16px}
+      hr{border:0;border-top:1px dashed #333;margin:10px 0}
+      p{margin:4px 0;font-size:12px}
+    </style></head><body>
+      <h2>${storeName || "SMKON"}</h2>
+      <p><strong>VALE-TROCA / PRESENTE</strong></p>
+      <hr/>
+      <p>Venda: #${result.number}</p>
+      <p>Data: ${new Date().toLocaleDateString("pt-BR")}</p>
+      <p>Sem exibição de valores</p>
+      <hr/>
+      <p>Apresente este cupom na loja para efetuar a troca.</p>
+    </body></html>`);
+    win.document.close();
+    win.focus();
+    win.print();
+  };
+
   return (
     <div className="modal-backdrop">
       <div className="modal small-modal success-modal">
@@ -608,6 +649,8 @@ export function SaleSuccessModal({
         )}
         <div className="modal-actions center-actions" style={{ flexWrap: "wrap" }}>
           <button type="button" className="secondary" onClick={onPrint}><Printer size={15} /> Recibo</button>
+          <button type="button" className="secondary" onClick={printGiftReceipt}><Printer size={15} /> Vale-Troca</button>
+          <button type="button" className="secondary" onClick={shareWhatsAppReceipt}>WhatsApp</button>
           {(!fiscalDoc || fiscalDoc.status === "rejected") && onEmitNfce && (
             <button type="button" className="secondary" disabled={fiscalBusy} onClick={onEmitNfce}>
               <FileCheck2 size={15} /> {fiscalBusy ? "Emitindo..." : "Emitir NFC-e"}
