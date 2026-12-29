@@ -40,6 +40,12 @@ export async function analyzeReferenceLabelImage(
 
   const elements: LabelElement[] = [];
   let z = 1;
+  // Prefixo único por análise para não colidir com IDs já existentes no template.
+  const uidSeed =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const uid = uidSeed.replace(/[^a-zA-Z0-9]/g, "").slice(0, 12) || "a1b2c3";
 
   // 1. Detect horizontal lines (rows where >65% of pixels are dark)
   const detectedLineRows: number[] = [];
@@ -59,7 +65,7 @@ export async function analyzeReferenceLabelImage(
   for (const rowY of detectedLineRows.slice(0, 3)) {
     const yMm = Math.round(((rowY / sampleH) * heightMm) * 10) / 10;
     elements.push({
-      id: `assist-line-${z}`,
+      id: `assist-${uid}-line-${z}`,
       type: "divider",
       name: `Divisória Detectada ${z}`,
       x: 2,
@@ -96,7 +102,7 @@ export async function analyzeReferenceLabelImage(
     const yMm = Math.max(2, Math.round((((bestBarcodeY - 12) / sampleH) * heightMm) * 10) / 10);
     const barH = Math.min(heightMm - yMm - 1.5, Math.max(8, heightMm * 0.35));
     elements.push({
-      id: `assist-barcode-${z}`,
+      id: `assist-${uid}-barcode-${z}`,
       type: "barcode",
       name: "Código de Barras Detectado",
       x: 2,
@@ -119,7 +125,7 @@ export async function analyzeReferenceLabelImage(
 
   // 3. Add starter editable text & price placeholders in upper region
   elements.push({
-    id: `assist-title-${z}`,
+    id: `assist-${uid}-title-${z}`,
     type: "dynamic_text",
     name: "Nome do Produto",
     x: 2,
@@ -142,7 +148,7 @@ export async function analyzeReferenceLabelImage(
   });
 
   elements.push({
-    id: `assist-price-${z}`,
+    id: `assist-${uid}-price-${z}`,
     type: "price",
     name: "Preço",
     x: 2,

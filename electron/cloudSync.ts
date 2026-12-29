@@ -70,8 +70,20 @@ export function createCloudSyncManager(params: {
         return { client, tokens: updated, ctx };
       }
       if (requireSession) {
-        writeTokens(null);
-        throw new Error("Sessão na nuvem expirada. Entre novamente com seu e-mail e senha.");
+        const errMsg = String(error?.message || "").toLowerCase();
+        const isAuthInvalid =
+          error?.status === 400 ||
+          error?.status === 401 ||
+          errMsg.includes("invalid_grant") ||
+          errMsg.includes("refresh_token_not_found") ||
+          errMsg.includes("invalid refresh token") ||
+          errMsg.includes("jwt");
+        // NEVER delete refresh token when offline / network unreachable!
+        if (isAuthInvalid) {
+          writeTokens(null);
+          throw new Error("Sessão na nuvem expirada. Entre novamente com seu e-mail e senha.");
+        }
+        throw new Error(`Sem conexão com a nuvem (${error?.message || "offline"}). A fila local será enviada quando a internet voltar.`);
       }
     } else if (requireSession) {
       throw new Error("Faça login na conta da nuvem antes de continuar.");
@@ -106,8 +118,10 @@ export function createCloudSyncManager(params: {
 
     configure(supabaseUrl: string, supabaseAnonKey?: string) {
       const cleanUrl = String(supabaseUrl || "").trim();
-      if (cleanUrl && !/^https:\/\/[a-z0-9.-]+/i.test(cleanUrl)) {
-        throw new Error("URL do Supabase inválida. Use o formato https://seu-projeto.supabase.co");
+      if (cleanUrl) {
+        let parsed: URL;
+        try { parsed = new URL(cleanUrl); } catch { throw new Error("URL do Supabase inválida. Use o formato https://seu-projeto.supabase.co"); }
+        if (parsed.protocol !== "https:") throw new Error("A URL do Supabase deve usar HTTPS.");
       }
       params.db.saveCloudContext({
         supabase_url: cleanUrl || null,
@@ -288,73 +302,105 @@ export function createCloudSyncManager(params: {
       return params.db.retryFailedOutboxEvents();
     },
 
-    async syncNow(): Promise<{ synced: number; skipped?: boolean; error?: string }> {
-      const ctx = params.db.getCloudContext();
-      if (!ctx || ctx.sync_enabled !== 1 || !ctx.company_id || !ctx.branch_id || !ctx.terminal_id) {
-        return { synced: 0, skipped: true };
-      }
-      const tokens = readTokens();
-      if (!tokens) {
-        return { synced: 0, skipped: true };
-      }
+    syncNow: (() => {
+      let inFlight = false;
+      let lastPullAt = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+      return async function syncNow(): Promise<{ synced: number; pulled?: number; skipped?: boolean; error?: string }> {
+        if (inFlight) return { synced: 0, skipped: true };
+        const ctx = params.db.getCloudContext();
+        if (!ctx || ctx.sync_enabled !== 1 || !ctx.company_id || !ctx.branch_id || !ctx.terminal_id) {
+          return { synced: 0, skipped: true };
+        }
+        const tokens = readTokens();
+        if (!tokens) {
+          return { synced: 0, skipped: true };
+        }
+        inFlight = true;
+        try {
+          const events = params.db.claimPendingOutboxEvents(25) as any[];
+          try {
+            const { client } = await buildClient(true);
+            const { data: termRow, error: termErr } = await client
+              .from("terminals")
+              .select("status")
+              .eq("id", ctx.terminal_id)
+              .maybeSingle();
+            if (termErr) throw new Error(termErr.message);
+            if (termRow && (termRow.status === "revoked" || termRow.status === "blocked")) {
+              params.db.saveCloudContext({ sync_enabled: false, last_sync_error: "Terminal revogado na nuvem." });
+              for (const ev of events) {
+                params.db.markOutboxRetry(ev.id, "Terminal revogado na nuvem.", 3600, true);
+              }
+              return { synced: 0, error: "Terminal revogado na nuvem." };
+            }
 
-      const events = params.db.claimPendingOutboxEvents(25) as any[];
-      if (!events.length) {
-        return { synced: 0 };
-      }
+            if (events.length) {
+              const rowsToInsert = events.map((ev) => ({
+                company_id: ev.company_id,
+                branch_id: ev.branch_id,
+                terminal_id: ev.terminal_id,
+                entity_type: ev.entity_type,
+                entity_id: ev.entity_id,
+                operation: ev.operation,
+                client_event_id: ev.id,
+                payload: {
+                  schema_version: ev.schema_version,
+                  data: JSON.parse(ev.payload_json)
+                },
+                client_created_at: ev.occurred_at
+              }));
 
-      try {
-        const { client } = await buildClient(true);
-        // Check terminal revocation before dispatching batch
-        const { data: termRow, error: termErr } = await client
-          .from("terminals")
-          .select("status")
-          .eq("id", ctx.terminal_id)
-          .maybeSingle();
-        if (termErr) throw new Error(termErr.message);
-        if (termRow && (termRow.status === "revoked" || termRow.status === "blocked")) {
-          params.db.saveCloudContext({ sync_enabled: false, last_sync_error: "Terminal revogado na nuvem." });
-          for (const ev of events) {
-            params.db.markOutboxRetry(ev.id, "Terminal revogado na nuvem.", 3600, true);
+              const { error: upErr } = await client
+                .from("sync_events")
+                .upsert(rowsToInsert, { onConflict: "company_id,client_event_id", ignoreDuplicates: true });
+              if (upErr) throw new Error(upErr.message);
+
+              params.db.markOutboxSynced(events.map((e) => e.id));
+            }
+
+            // Pull sync multi-terminal: aplica alterações de produtos e clientes de outros caixas
+            let pulled = 0;
+            const { data: remoteEvents, error: pullErr } = await client
+              .from("sync_events")
+              .select("entity_type, entity_id, payload, created_at")
+              .eq("company_id", ctx.company_id)
+              .neq("terminal_id", ctx.terminal_id)
+              .in("entity_type", ["product", "customer"])
+              .gt("created_at", lastPullAt)
+              .order("created_at", { ascending: true })
+              .limit(100);
+            if (!pullErr && Array.isArray(remoteEvents) && remoteEvents.length) {
+              for (const rev of remoteEvents) {
+                const payloadData = (rev.payload as any)?.data;
+                if (payloadData && params.db.applyRemoteSyncEvent(rev.entity_type, rev.entity_id, payloadData)) {
+                  pulled++;
+                }
+                if (rev.created_at && String(rev.created_at) > lastPullAt) {
+                  lastPullAt = String(rev.created_at);
+                }
+              }
+            }
+
+            await client.from("terminals").update({ last_seen_at: new Date().toISOString() }).eq("id", ctx.terminal_id);
+            if (events.length || pulled > 0) {
+              params.db.saveCloudContext({ last_sync_at: new Date().toISOString(), last_sync_error: null });
+            }
+            return { synced: events.length, pulled };
+          } catch (err) {
+            const message = err instanceof Error ? err.message : "Erro ao sincronizar com a nuvem.";
+            for (const ev of events) {
+              const attempts = Number(ev.attempt_count || 0) + 1;
+              const jitter = Math.floor(Math.random() * 5);
+              const delay = Math.min(3600, 5 * Math.pow(2, Math.min(9, attempts)) + jitter);
+              params.db.markOutboxRetry(ev.id, message, delay, false);
+            }
+            params.db.saveCloudContext({ last_sync_error: message.slice(0, 300) });
+            return { synced: 0, error: message };
           }
-          return { synced: 0, error: "Terminal revogado na nuvem." };
+        } finally {
+          inFlight = false;
         }
-
-        const rowsToInsert = events.map((ev) => ({
-          company_id: ev.company_id,
-          branch_id: ev.branch_id,
-          terminal_id: ev.terminal_id,
-          entity_type: ev.entity_type,
-          entity_id: ev.entity_id,
-          operation: ev.operation,
-          client_event_id: ev.id,
-          payload: {
-            schema_version: ev.schema_version,
-            data: JSON.parse(ev.payload_json)
-          },
-          client_created_at: ev.occurred_at
-        }));
-
-        const { error: upErr } = await client
-          .from("sync_events")
-          .upsert(rowsToInsert, { onConflict: "company_id,client_event_id", ignoreDuplicates: true });
-        if (upErr) throw new Error(upErr.message);
-
-        params.db.markOutboxSynced(events.map((e) => e.id));
-        await client.from("terminals").update({ last_seen_at: new Date().toISOString() }).eq("id", ctx.terminal_id);
-        params.db.saveCloudContext({ last_sync_at: new Date().toISOString(), last_sync_error: null });
-        return { synced: events.length };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "Erro ao sincronizar com a nuvem.";
-        for (const ev of events) {
-          const attempts = Number(ev.attempt_count || 0) + 1;
-          const jitter = Math.floor(Math.random() * 5);
-          const delay = Math.min(3600, 5 * Math.pow(2, Math.min(9, attempts)) + jitter);
-          params.db.markOutboxRetry(ev.id, message, delay, false);
-        }
-        params.db.saveCloudContext({ last_sync_error: message.slice(0, 300) });
-        return { synced: 0, error: message };
-      }
-    }
+      };
+    })()
   };
 }

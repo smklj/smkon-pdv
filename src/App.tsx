@@ -24,20 +24,24 @@ import {
 } from "./components/PosModals";
 import { FiscalDocumentsView, SettingsView } from "./components/FiscalAndConfigViews";
 import { BrandMark } from "./components/BrandMark";
+import { ConfirmModal } from "./components/ConfirmModal";
+import { ModalBackdrop } from "./components/ModalBackdrop";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import pkg from "../package.json";
 import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsHelpModal } from "./components/pos/ShortcutsHelpModal";
 import { SupervisorPinModal } from "./components/pos/SupervisorPinModal";
+import { PosFullscreen } from "./components/pos/PosFullscreen";
 import { ALL_PAYMENT_METHODS, CARD_BRANDS, PAYMENT_METHODS, POS_DENSITY_KEY, POS_SOUND_KEY, POS_THEME_KEY } from "./constants/pos";
 import {
   calcCartTotals, calcCashChange, calcLineGrossCents, calcLineNetCents,
-  calcMultiPayments, calcQuickCashBills, calcSplitPayments, fromCents, normalizeQty,
+  calcMultiPayments, calcQuickCashBills, calcSplitPayments, fromCents, normalizeQty, toCents,
   type CartItem, type MultiPaymentEntry
 } from "./utils/money";
 import { matchScaleProduct, resolveEffectiveUnitPrice } from "./utils/scaleBarcode";
 import { generateIdempotencyKey, sanitizeBarcode, sanitizeSearchQuery } from "./utils/sanitize";
 import { useDebouncedValue } from "./hooks/useDebouncedValue";
-import { playScanBeep, useBarcodeScanner } from "./hooks/useBarcodeScanner";
+import { playScanBeep } from "./hooks/useBarcodeScanner";
 import { clearCartSnapshot, useCartAutoPersistence } from "./hooks/usePersistedCart";
 import type { LabelSubTab } from "./labels/LabelModuleView";
 
@@ -99,6 +103,16 @@ function localDateIso(offsetDays = 0) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+/** Aceita leituras no formato `2*SKU`, `2xSKU` ou `1,5*SKU` e devolve quantidade + código. */
+function parseMultiplier(rawValue: string): { qty: number; code: string } {
+  const raw = rawValue.trim();
+  const match = raw.match(/^(\d+(?:[.,]\d+)?)[*x](.+)$/i);
+  if (!match) return { qty: 1, code: raw };
+  const parsedQty = Number(match[1].replace(",", "."));
+  if (!Number.isFinite(parsedQty) || parsedQty <= 0) return { qty: 1, code: raw };
+  return { qty: parsedQty, code: match[2].trim() };
+}
+
 export default function App() {
   const [page, setPage] = useState("Visão geral");
   const [authReady, setAuthReady] = useState(false);
@@ -157,7 +171,7 @@ export default function App() {
   const [saleDiscountType, setSaleDiscountType] = useState<"value" | "percent">("value");
   const [saleDiscountInput, setSaleDiscountInput] = useState("");
   const [saleNotes, setSaleNotes] = useState("");
-  const [payment, setPayment] = useState("PIX");
+  const [payment, setPayment] = useState("Dinheiro");
   const [splitEnabled, setSplitEnabled] = useState(false);
   const [secondPayment, setSecondPayment] = useState("Dinheiro");
   const [firstAmount, setFirstAmount] = useState("");
@@ -193,19 +207,25 @@ export default function App() {
   } | null>(null);
   const [activeTableIdToClear, setActiveTableIdToClear] = useState<string | null>(null);
   const [activeQuoteIdToConvert, setActiveQuoteIdToConvert] = useState<string | null>(null);
+  const [activeServiceOrderToDeliver, setActiveServiceOrderToDeliver] = useState<ServiceOrderRecord | null>(null);
   const [scannerSound, setScannerSound] = useState<boolean>(() => {
     try { return window.localStorage.getItem(POS_SOUND_KEY) !== "off"; } catch { return true; }
   });
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const discountInputRef = useRef<HTMLInputElement | null>(null);
   const checkoutInFlightRef = useRef(false);
   const idempotencyKeyRef = useRef<string>(generateIdempotencyKey());
   const debouncedSearch = useDebouncedValue(search, 110);
 
   // Modals & UI feedback
   const [notice, setNotice] = useState("");
+  const [confirmState, setConfirmState] = useState<{ title: string; message: string; confirmLabel?: string; danger?: boolean; onConfirm: () => void } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cashBusy, setCashBusy] = useState(false);
+  const [cashError, setCashError] = useState("");
+  const [operatorBusy, setOperatorBusy] = useState(false);
+  const [pinResetBusy, setPinResetBusy] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
   const [showProduct, setShowProduct] = useState(false);
   const [labelProduct, setLabelProduct] = useState<Product | null>(null);
   const [labelCopies, setLabelCopies] = useState("1");
@@ -285,9 +305,12 @@ export default function App() {
   async function refresh() {
     if (!authUser) return;
     const admin = authUser.role === "admin";
-    const [p, ap, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, cl, pu, pa, pendLabels, lblNotifs, prof, expList] = await Promise.all([
-      window.smkon.listProducts(),
-      admin ? window.smkon.listAllProducts() : window.smkon.listProducts(),
+    // Administrador já recebe todos os produtos em uma única consulta (inclui inativos).
+    const productsPromise = admin
+      ? window.smkon.listAllProducts().then((all) => ({ active: all.filter((p) => p.active === 1), all }))
+      : window.smkon.listProducts().then((active) => ({ active, all: active }));
+    const [productData, s, c, cu, su, mv, cs, cm, css, hs, ss, fs, fd, pi, cl, pu, pa, pendLabels, lblNotifs, prof, expList] = await Promise.all([
+      productsPromise,
       window.smkon.listSales(),
       window.smkon.currentCash(),
       window.smkon.listCustomers(),
@@ -302,14 +325,14 @@ export default function App() {
       window.smkon.listFiscalDocuments(),
       window.smkon.getPaymentIntegrations(),
       window.smkon.getCloudStatus(),
-      admin ? window.smkon.listPurchases() : Promise.resolve([]),
+      (admin || authUser?.role === "manager") ? window.smkon.listPurchases() : Promise.resolve([]),
       admin ? window.smkon.listPayables() : Promise.resolve([]),
       window.smkon.labelsListPendingItems({ status: "pending" }).catch(() => []),
       window.smkon.labelsListNotifications(false).catch(() => []),
       window.smkon.getBusinessProfile().catch(() => null),
       window.smkon.listExpiringProducts(30).catch(() => [])
     ]);
-    setProducts(p); setAllProducts(ap); setSales(s); setCash(c);
+    setProducts(productData.active); setAllProducts(productData.all); setSales(s); setCash(c);
     setCustomers(cu); setSuppliers(su); setMovements(mv);
     setCashSummary(cs); setCashMovements(cm); setCashSessions(css);
     setHeldSales(hs); setStoreSettings(ss);
@@ -350,13 +373,26 @@ export default function App() {
   }, [authUser]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Operadores") window.smkon.listOperators().then(setOperators).catch((e) => setNotice(e.message)); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Financeiro") loadFinancialReport(); }, [authUser, page]);
-  useEffect(() => { if (authUser?.role === "admin" && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
-  useEffect(() => { if (authUser?.role === "admin" && page === "Estoque") loadInventoryInsights(); }, [authUser, page]);
+  useEffect(() => { if ((authUser?.role === "admin" || authUser?.role === "manager") && page === "Relatórios") loadManagementReport(); }, [authUser, page]);
+  useEffect(() => { if ((authUser?.role === "admin" || authUser?.role === "manager") && page === "Estoque") loadInventoryInsights(); }, [authUser, page]);
   useEffect(() => { if (authUser?.role === "admin" && page === "Configurações") loadPrinterConfiguration(); }, [authUser, page]);
   useEffect(() => { if (!notice) return; const t = setTimeout(() => setNotice(""), 4500); return () => clearTimeout(t); }, [notice]);
 
   useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = themeMode;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", themeMode === "dark" ? "#0c121c" : themeMode === "contrast" ? "#000000" : "#f3f5f8");
     try { window.localStorage.setItem(POS_THEME_KEY, themeMode); } catch {}
   }, [themeMode]);
 
@@ -438,7 +474,7 @@ export default function App() {
     stockAdjustTarget || showCashMovementModal || cancelSaleTarget || saleDetailData ||
     purchaseDetailData || payableHistoryData || showHoldPrompt || showHeldList ||
     pixQrModal || pointOrderModal || saleSuccessModal || auditLogsModal || showShortcutsModal ||
-    showCommandPalette || supervisorPrompt
+    showCommandPalette || supervisorPrompt || confirmState
   );
 
   const handleRestorePersistedCart = useCallback((restored: {
@@ -471,94 +507,14 @@ export default function App() {
     onRestore: handleRestorePersistedCart
   });
 
-  useBarcodeScanner({
-    enabled: Boolean(authUser && page === "Frente de caixa" && !anyModalOpen),
-    onScan: (rawCode) => {
-      const clean = sanitizeBarcode(rawCode);
-      if (!clean) return;
-      if (businessProfile.enableWeightedScale) {
-        const scaleHit = matchScaleProduct(clean, products, businessProfile.scaleBarcodeMode);
-        if (scaleHit) {
-          addToCart(scaleHit.product, scaleHit.quantity);
-          if (scannerSound) playScanBeep("ok");
-          setNotice(`Balança: ${scaleHit.product.name} (${scaleHit.quantity} ${scaleHit.product.unit || "KG"})`);
-          return;
-        }
-      }
-      const term = clean.toLocaleLowerCase();
-      const exact = products.find((p) => (p.barcode || "").trim().toLocaleLowerCase() === term)
-        || products.find((p) => (p.sku || "").trim().toLocaleLowerCase() === term);
-      if (exact) {
-        addToCart(exact, 1);
-        if (scannerSound) playScanBeep("ok");
-      } else {
-        if (scannerSound) playScanBeep("error");
-        setNotice(`Código não encontrado: ${clean}`);
-      }
-    }
-  });
+  // O leitor global da Frente de caixa fica em PosFullscreen (junto com os modais locais da tela cheia).
 
-  const checkoutRef = useRef<() => void>(() => {});
-  const changeQtyRef = useRef<(id: string, delta: number) => void>(() => {});
-  const lastCartItemIdRef = useRef<string | null>(null);
-  lastCartItemIdRef.current = cart.length ? cart[cart.length - 1].product.id : null;
+  // Atalhos da Frente de Caixa são tratados por PosFullscreen (mapa do mockup).
 
-  // Global keyboard shortcuts for Frente de caixa (zero stale closures)
-  useEffect(() => {
-    if (!authUser || page !== "Frente de caixa") return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (showShortcutsModal) { setShowShortcutsModal(false); return; }
-        if (saleSuccessModal) { setSaleSuccessModal(null); return; }
-        if (pixQrModal) { setPixQrModal(null); return; }
-        if (showHoldPrompt) { setShowHoldPrompt(false); return; }
-        if (showHeldList) { setShowHeldList(false); return; }
-        if (search) { setSearch(""); searchInputRef.current?.focus(); }
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName?.toUpperCase();
-      const isEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
-
-      if (e.key === "F1" || (!isEditable && e.key === "?")) {
-        e.preventDefault();
-        setShowShortcutsModal((prev) => !prev);
-        return;
-      }
-      if (anyModalOpen) return;
-      if (e.key === "F2") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      } else if (e.key === "F4") {
-        e.preventDefault();
-        if (cart.length && !busy && !checkoutInFlightRef.current) checkoutRef.current();
-      } else if (e.key === "F8") {
-        e.preventDefault();
-        discountInputRef.current?.focus();
-        discountInputRef.current?.select();
-      } else if (e.key === "F9") {
-        e.preventDefault();
-        if (cart.length) setShowHoldPrompt(true);
-        else setShowHeldList(true);
-      } else if (e.altKey && ["1", "2", "3", "4"].includes(e.key)) {
-        e.preventDefault();
-        const method = PAYMENT_METHODS[Number(e.key) - 1];
-        if (method) {
-          setPayment(method);
-          if (method !== "Dinheiro" && !splitEnabled) setCashReceivedInput("");
-        }
-      } else if (!isEditable && (e.key === "+" || e.key === "=") && lastCartItemIdRef.current) {
-        e.preventDefault();
-        changeQtyRef.current(lastCartItemIdRef.current, 1);
-      } else if (!isEditable && e.key === "-" && lastCartItemIdRef.current) {
-        e.preventDefault();
-        changeQtyRef.current(lastCartItemIdRef.current, -1);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [authUser, page, anyModalOpen, cart.length, busy, search, splitEnabled, saleSuccessModal, pixQrModal, showHoldPrompt, showHeldList, showShortcutsModal]);
+  const nextSaleNumber = useMemo(
+    () => sales.reduce((max, s) => Math.max(max, Number(s.number) || 0), 0) + 1,
+    [sales]
+  );
 
   async function loadPrinterConfiguration() {
     setPrinterBusy(true);
@@ -666,7 +622,15 @@ export default function App() {
   }
 
   async function logout() {
-    await window.smkon.logout(); setAuthUser(null); setPage("Visão geral"); setCart([]); setAuthPin("");
+    await window.smkon.logout();
+    clearCartSnapshot();
+    idempotencyKeyRef.current = generateIdempotencyKey();
+    setAuthUser(null); setPage("Visão geral"); setCart([]); setAuthPin("");
+    setSelectedCustomerId(""); setSaleDiscountInput(""); setSaleNotes("");
+    setSplitEnabled(false); setMultiPayments([]); setFirstAmount(""); setCashReceivedInput("");
+    setCardBrand(""); setCardInstallments("1"); setCardNsu("");
+    setActiveTableIdToClear(null); setActiveQuoteIdToConvert(null); setActiveServiceOrderToDeliver(null);
+    setEditingCartItemId(null); setSearch("");
   }
 
   function addOperator() {
@@ -676,18 +640,28 @@ export default function App() {
 
   async function saveOperator(e: FormEvent) {
     e.preventDefault();
+    if (operatorBusy) return;
+    if (!/^\d{6,12}$/.test(operatorForm.pin)) { setNotice("O PIN deve ter de 6 a 12 dígitos numéricos."); return; }
+    setOperatorBusy(true);
     try {
       await window.smkon.createOperator(operatorForm.name, operatorForm.pin, operatorForm.role);
       setShowOperatorForm(false); setOperatorForm({ name: "", pin: "", role: "operator" });
       setOperators(await window.smkon.listOperators()); setNotice("Usuário criado. Entregue o PIN diretamente ao operador.");
     } catch (error) { setNotice(error instanceof Error ? error.message : "Não foi possível criar o usuário."); }
+    finally { setOperatorBusy(false); }
   }
 
   async function toggleOperator(operator: { id: string; name: string; active: number }) {
     const active = operator.active !== 1;
-    if (!active && !window.confirm(`Inativar ${operator.name}?`)) return;
-    try { await window.smkon.setOperatorActive(operator.id, active); setOperators(await window.smkon.listOperators()); setNotice(active ? "Operador reativado." : "Operador inativado."); }
-    catch (error) { setNotice(error instanceof Error ? error.message : "Falha ao alterar operador."); }
+    const run = async () => {
+      try { await window.smkon.setOperatorActive(operator.id, active); setOperators(await window.smkon.listOperators()); setNotice(active ? "Operador reativado." : "Operador inativado."); }
+      catch (error) { setNotice(error instanceof Error ? error.message : "Falha ao alterar operador."); }
+    };
+    if (!active) {
+      setConfirmState({ title: "Inativar operador", message: `Deseja realmente inativar o acesso de ${operator.name}?`, confirmLabel: "Inativar", onConfirm: () => { setConfirmState(null); run(); } });
+      return;
+    }
+    await run();
   }
 
   function resetOperatorPin(operator: { id: string; name: string }) {
@@ -696,11 +670,14 @@ export default function App() {
 
   async function saveResetPin(e: FormEvent) {
     e.preventDefault();
-    if (!pinResetTarget) return;
+    if (!pinResetTarget || pinResetBusy) return;
+    if (!/^\d{6,12}$/.test(newOperatorPin)) { setNotice("O PIN deve ter de 6 a 12 dígitos numéricos."); return; }
+    setPinResetBusy(true);
     try {
       await window.smkon.changeOperatorPin(pinResetTarget.id, newOperatorPin);
       setPinResetTarget(null); setNewOperatorPin(""); setNotice("PIN alterado com sucesso.");
     } catch (error) { setNotice(error instanceof Error ? error.message : "Falha ao alterar PIN."); }
+    finally { setPinResetBusy(false); }
   }
 
   const lowStockThreshold = Number(storeSettings?.low_stock_threshold ?? 5);
@@ -764,7 +741,8 @@ export default function App() {
     const val = Math.max(0, Number(valueStr.replace(",", ".")) || 0);
     setCart((prev) => prev.map((i) => {
       if (i.product.id !== id) return i;
-      const maxDisc = Math.round(i.product.price * i.quantity * 100) / 100;
+      const effPrice = resolveEffectiveUnitPrice(i.product, i.quantity);
+      const maxDisc = Math.round(effPrice * i.quantity * 100) / 100;
       return { ...i, discountAmount: Math.min(maxDisc, Math.round(val * 100) / 100) };
     }));
   }
@@ -782,15 +760,9 @@ export default function App() {
         return;
       }
     }
-    let qty = 1;
-    const multMatch = raw.match(/^(\d+(?:[.,]\d+)?)[*x](.+)$/i);
-    if (multMatch) {
-      const parsedQty = Number(multMatch[1].replace(",", "."));
-      if (Number.isFinite(parsedQty) && parsedQty > 0) {
-        qty = parsedQty;
-        raw = multMatch[2].trim();
-      }
-    }
+    const parsed = parseMultiplier(raw);
+    const qty = parsed.qty;
+    raw = parsed.code;
     const term = raw.toLocaleLowerCase();
     if (!term) return;
     const exact = products.find((p) => (p.barcode || "").trim().toLocaleLowerCase() === term)
@@ -809,10 +781,11 @@ export default function App() {
     setNotice(matches.length ? "Leitura ambígua. Informe o código completo ou selecione o produto." : "Nenhum produto encontrado para este código.");
   }
 
-  async function showPixQr() {
-    if (pixPaymentPortion <= 0) return;
+  async function showPixQr(amountOverride?: number) {
+    const pixAmount = amountOverride ?? pixPaymentPortion;
+    if (pixAmount <= 0) return;
     try {
-      const res = await window.smkon.createDynamicPix(pixPaymentPortion, `Venda ${storeSettings?.store_name || "SMKON"}`, selectedCustomerId || undefined);
+      const res = await window.smkon.createDynamicPix(pixAmount, `Venda ${storeSettings?.store_name || "SMKON"}`, selectedCustomerId || undefined);
       if (!res.configured || !res.svg || !res.payload) {
         setNotice("Cadastre a chave PIX ou token API em Configurações para gerar QR Code.");
         return;
@@ -824,7 +797,7 @@ export default function App() {
         payload: res.payload,
         svg: res.svg,
         pixKey: res.pixKey,
-        amount: pixPaymentPortion
+        amount: pixAmount
       });
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Não foi possível gerar o QR Code PIX.");
@@ -858,6 +831,11 @@ export default function App() {
     if (cashInsufficient) { setNotice("O valor recebido em dinheiro é menor que o valor cobrado em dinheiro."); return; }
     if (usingMulti && !multiSummary.isValid) { setNotice("A soma das formas de pagamento múltiplas precisa fechar exatamente o total."); return; }
     if (splitEnabled && !usingMulti && !splitSummary.isValid) { setNotice("Informe um valor válido para a primeira forma de pagamento."); return; }
+    const activeMethods = usingMulti ? multiSummary.entries.map((e) => e.method) : splitEnabled ? [payment, secondPayment] : [payment];
+    if (cartTotalCents > 0 && activeMethods.some((m) => m === "Crediário" || m === "Crédito Loja") && !selectedCustomerId) {
+      setNotice("Selecione um cliente cadastrado para vendas no Crediário ou Crédito Loja.");
+      return;
+    }
     checkoutInFlightRef.current = true;
     setBusy(true);
     try {
@@ -899,6 +877,23 @@ export default function App() {
         await window.smkon.updateQuoteStatus(activeQuoteIdToConvert, "converted", result.id).catch(() => {});
         setActiveQuoteIdToConvert(null);
       }
+      if (activeServiceOrderToDeliver) {
+        await window.smkon.saveServiceOrder({
+          id: activeServiceOrderToDeliver.id,
+          deviceLabel: activeServiceOrderToDeliver.device_label,
+          reportedIssue: activeServiceOrderToDeliver.reported_issue,
+          customerId: activeServiceOrderToDeliver.customer_id || undefined,
+          customerName: activeServiceOrderToDeliver.customer_name || undefined,
+          serialImei: activeServiceOrderToDeliver.serial_imei || undefined,
+          technicalNotes: activeServiceOrderToDeliver.technical_notes || undefined,
+          laborAmount: activeServiceOrderToDeliver.labor_amount,
+          partsAmount: activeServiceOrderToDeliver.parts_amount,
+          discountAmount: activeServiceOrderToDeliver.discount_amount,
+          warrantyDays: activeServiceOrderToDeliver.warranty_days,
+          status: "delivered"
+        }).catch(() => {});
+        setActiveServiceOrderToDeliver(null);
+      }
       clearCartSnapshot();
       idempotencyKeyRef.current = generateIdempotencyKey();
       setCart([]); setSplitEnabled(false); setMultiPayments([]); setFirstAmount(""); setCashReceivedInput("");
@@ -926,14 +921,17 @@ export default function App() {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Não foi possível concluir a venda.";
+      if (overrideMeta?.supervisorPin) {
+        throw new Error(msg);
+      }
       if (msg.includes("PIN de autorização")) {
         setSupervisorPrompt({
           title: "Autorização de desconto",
           reason: msg,
           onAuthorize: async (pin) => {
-            setSupervisorPrompt(null);
             checkoutInFlightRef.current = false;
             await checkout({ ...overrideMeta, supervisorPin: pin });
+            setSupervisorPrompt(null);
           }
         });
       } else {
@@ -944,8 +942,54 @@ export default function App() {
       setBusy(false);
     }
   }
-  checkoutRef.current = () => { checkout(); };
-  changeQtyRef.current = changeQty;
+  function removeCartItem(productId: string) {
+    setCart((prev) => prev.filter((item) => item.product.id !== productId));
+  }
+
+  function clearSaleCart() {
+    clearCartSnapshot();
+    idempotencyKeyRef.current = generateIdempotencyKey();
+    setCart([]); setSaleDiscountInput(""); setCashReceivedInput(""); setFirstAmount(""); setSplitEnabled(false); setMultiPayments([]);
+    setSelectedCustomerId(""); setSaleNotes(""); setCardBrand(""); setCardInstallments("1"); setCardNsu("");
+    setActiveTableIdToClear(null); setActiveQuoteIdToConvert(null); setActiveServiceOrderToDeliver(null);
+  }
+
+  function requestClearCart() {
+    if (!cart.length) return;
+    setConfirmState({
+      title: "Limpar carrinho",
+      message: `Deseja limpar ${cartCount} item(ns) do carrinho atual?`,
+      confirmLabel: "Limpar",
+      onConfirm: () => {
+        setConfirmState(null);
+        clearSaleCart();
+        setNotice("Venda cancelada. Caixa livre para nova venda.");
+      }
+    });
+  }
+
+  function handleSplitChange(enabled: boolean, secondMethod?: string) {
+    setMultiPayments([]);
+    setSplitEnabled(enabled);
+    if (!enabled) {
+      setFirstAmount("");
+      return;
+    }
+    if (secondMethod) {
+      setSecondPayment(secondMethod);
+      const half = cartTotalCents > 0 ? fromCents(Math.round(cartTotalCents / 2)).toFixed(2) : "";
+      setFirstAmount(half);
+    }
+  }
+
+  async function printSaleReceiptById(saleId: string, paperWidth: 80 | 58) {
+    try {
+      const res = await window.smkon.printReceipt(saleId, paperWidth);
+      if (res?.success) setNotice(`Cupom ${paperWidth}mm enviado para impressão.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Não foi possível imprimir o cupom.");
+    }
+  }
 
   async function confirmHoldSale(label: string, notes: string) {
     try {
@@ -972,8 +1016,10 @@ export default function App() {
       let skipped = 0;
       for (const line of parsed) {
         const prod = products.find((p) => p.id === line.productId);
-        if (!prod || prod.stock <= 0) { skipped++; continue; }
-        const qty = Math.min(prod.stock, Number(line.quantity) || 1);
+        if (!prod) { skipped++; continue; }
+        const isService = prod.item_type === "service";
+        if (!isService && prod.stock <= 0) { skipped++; continue; }
+        const qty = isService ? (Number(line.quantity) || 1) : Math.min(prod.stock, Number(line.quantity) || 1);
         restored.push({ product: prod, quantity: qty, discountAmount: Number(line.discountAmount || 0) });
       }
       if (!restored.length) {
@@ -1040,9 +1086,15 @@ export default function App() {
 
   async function toggleProduct(product: Product) {
     const next = product.active !== 1;
-    if (!next && !window.confirm(`Inativar "${product.name}"? O histórico de vendas será preservado.`)) return;
-    try { await window.smkon.setProductActive(product.id, next); await refresh(); setNotice(next ? "Produto reativado." : "Produto inativado; histórico preservado."); }
-    catch (e) { setNotice(e instanceof Error ? e.message : "Não foi possível alterar o produto."); }
+    const run = async () => {
+      try { await window.smkon.setProductActive(product.id, next); await refresh(); setNotice(next ? "Produto reativado." : "Produto inativado; histórico preservado."); }
+      catch (e) { setNotice(e instanceof Error ? e.message : "Não foi possível alterar o produto."); }
+    };
+    if (!next) {
+      setConfirmState({ title: "Inativar produto", message: `Inativar "${product.name}"? O histórico de vendas será preservado.`, confirmLabel: "Inativar", onConfirm: () => { setConfirmState(null); run(); } });
+      return;
+    }
+    await run();
   }
 
   async function confirmCancelSale(reason: string, supervisorPin?: string) {
@@ -1051,16 +1103,21 @@ export default function App() {
       const result = await window.smkon.cancelSale(cancelSaleTarget.id, reason, supervisorPin);
       setCancelSaleTarget(null);
       await refresh();
-      setNotice(`Venda #${result.saleNumber} cancelada. Estoque restaurado e operação auditada.`);
+      setNotice(
+        (result as any).hasAuthorizedNfce
+          ? `Venda #${result.saleNumber} cancelada. ATENÇÃO: esta venda possui NFC-e autorizada — cancele a nota na aba Notas Fiscais dentro de 30 minutos.`
+          : `Venda #${result.saleNumber} cancelada. Estoque restaurado e operação auditada.`
+      );
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Não foi possível cancelar a venda.";
+      if (supervisorPin) throw new Error(msg);
       if (msg.includes("PIN de um Gerente")) {
         setSupervisorPrompt({
           title: "Autorizar cancelamento",
           reason: msg,
           onAuthorize: async (pin) => {
-            setSupervisorPrompt(null);
             await confirmCancelSale(reason, pin);
+            setSupervisorPrompt(null);
           }
         });
       } else {
@@ -1223,16 +1280,45 @@ export default function App() {
   }
 
   async function toggleCash() {
+    if (cashBusy) return;
+    const amountCents = toCents(cashAmount);
+    if (cashAmount.trim() === "" || amountCents < 0) {
+      setCashError("Informe um valor válido em reais.");
+      return;
+    }
+    setCashBusy(true); setCashError("");
     try {
+      const amount = fromCents(amountCents);
       if (cash) {
-        const result = await window.smkon.closeCash(Number(cashAmount));
+        const result = await window.smkon.closeCash(amount);
         setNotice(`Caixa fechado. Previsto ${money(result.expected_amount)} · diferença ${money(result.difference)}.`);
       } else {
-        await window.smkon.openCash(Number(cashAmount));
+        await window.smkon.openCash(amount);
         setNotice("Caixa aberto e vinculado ao operador.");
       }
       setShowCash(false); setCashAmount("0"); await refresh();
-    } catch (e) { setNotice(e instanceof Error ? e.message : "Erro na operação de caixa."); }
+    } catch (e) { setCashError(e instanceof Error ? e.message : "Erro na operação de caixa."); }
+    finally { setCashBusy(false); }
+  }
+
+  function closeCashModal() {
+    if (cashBusy) return;
+    setShowCash(false);
+    setCashError("");
+  }
+
+  function printProductLabels() {
+    document.body.classList.add("printing-labels");
+    const cleanup = () => {
+      document.body.classList.remove("printing-labels");
+      window.removeEventListener("afterprint", cleanup);
+    };
+    window.addEventListener("afterprint", cleanup);
+    try {
+      window.print();
+    } finally {
+      window.setTimeout(cleanup, 1500);
+    }
   }
 
   async function openActivityModal() {
@@ -1291,12 +1377,13 @@ export default function App() {
     }
   ];
 
+  const quickCashBills = useMemo(() => calcQuickCashBills(cashPaymentPortionCents), [cashPaymentPortionCents]);
+
   if (!authReady) {
     return (
       <div className="auth-screen">
         <div className="auth-card">
-          <BrandMark className="auth-symbol" size={56} />
-          <h1>SMKON PDV</h1>
+          <img className="auth-logo" src={themeMode === "dark" || themeMode === "contrast" ? "./branding/logo-vertical-dark.webp" : "./branding/logo-vertical-light.webp"} alt="SMKON PDV" draggable={false} />
           <p>Inicializando ambiente seguro...</p>
         </div>
       </div>
@@ -1307,8 +1394,7 @@ export default function App() {
     return (
       <div className="auth-screen">
         <form className="auth-card" onSubmit={setupRequired ? submitFirstAdmin : submitLogin}>
-          <BrandMark className="auth-symbol" size={56} />
-          <h1>SMKON PDV</h1>
+          <img className="auth-logo" src={themeMode === "dark" || themeMode === "contrast" ? "./branding/logo-vertical-dark.webp" : "./branding/logo-vertical-light.webp"} alt="SMKON PDV" draggable={false} />
           <p>{setupRequired ? "Configure o administrador principal para proteger este terminal." : "Entre com seu PIN de operador para acessar o caixa."}</p>
           {setupRequired ? (
             <>
@@ -1358,8 +1444,6 @@ export default function App() {
   const filteredCustomers = customers.filter((c) => `${c.name} ${c.document || ""} ${c.phone || ""} ${c.email || ""}`.toLowerCase().includes(directorySearch.toLowerCase()));
   const filteredSuppliers = suppliers.filter((s) => `${s.name} ${s.document || ""} ${s.phone || ""} ${s.email || ""}`.toLowerCase().includes(directorySearch.toLowerCase()));
 
-  const quickCashBills = useMemo(() => calcQuickCashBills(cashPaymentPortionCents), [cashPaymentPortionCents]);
-
   return (
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <aside className="sidebar">
@@ -1373,7 +1457,7 @@ export default function App() {
         <div className="store-chip">
           <Store size={16} />
           <div><b>{storeSettings?.store_name || "Minha loja"}</b><span>{storeSettings?.city || "Ambiente local"}</span></div>
-          <span className="online-dot" />
+          <span className={`online-dot ${isOnline ? "" : "offline-dot"}`} title={isOnline ? "Conectado à internet" : "Sem internet · operando em modo local"} />
         </div>
         <div className="sidebar-nav-scroll">
           {visibleGroups.map((group) => (
@@ -1381,7 +1465,7 @@ export default function App() {
               <div className="nav-label">{group.label}</div>
               <nav>
                 {group.items.map((n) => (
-                  <button key={n.name} className={`nav-item ${page === n.name ? "active" : ""}`} onClick={() => setPage(n.name)}>
+                  <button key={n.name} title={n.name} aria-label={n.name} className={`nav-item ${page === n.name ? "active" : ""}`} onClick={() => setPage(n.name)}>
                     <n.icon size={18} />
                     <span>{n.name}</span>
                     {n.name === "Frente de caixa" && cartCount > 0 && <em>{cartCount}</em>}
@@ -1400,17 +1484,17 @@ export default function App() {
             onClick={() => { if (authUser.role === "admin") setPage("Configurações"); }}
             title={cloudStatus?.syncEnabled ? "Sincronização na nuvem ativa" : "Operando localmente offline"}
           >
-            {cloudStatus?.syncEnabled ? <Cloud size={14} style={{ color: "#117a51" }} /> : <CloudOff size={14} />}
+            {cloudStatus?.syncEnabled ? <Cloud size={14} style={{ color: "var(--success)" }} /> : <CloudOff size={14} />}
             <span>
               {cloudStatus?.syncEnabled
                 ? `Sync ativo · ${cloudStatus.outbox.pending} pend.`
                 : "Modo local (offline)"}
             </span>
           </button>
-          <div className="version">SMKON PDV <span>v2.8.2</span></div>
+          <div className="version">SMKON PDV <span>v{pkg.version}</span></div>
           <div className="user">
             <div className="avatar">{authUser.name.slice(0, 2).toUpperCase()}</div>
-            <div><b>{authUser.name}</b><span>{authUser.role === "admin" ? "Administrador" : "Operador de caixa"}</span></div>
+            <div><b>{authUser.name}</b><span>{authUser.role === "admin" ? "Administrador" : authUser.role === "manager" ? "Gerente" : "Operador de caixa"}</span></div>
             <button className="logout-btn" title="Sair" onClick={logout}><LogOut size={16} /></button>
           </div>
         </div>
@@ -1454,11 +1538,20 @@ export default function App() {
             <button
               type="button"
               className={`cash-pill-btn ${cash ? "" : "closed"}`}
-              onClick={() => { setCashAmount(cash ? String(cashSummary?.expected_amount ?? cash.opening_amount) : "0"); setShowCash(true); }}
-              title={cash ? "Clique para fechar o caixa" : "Clique para abrir o caixa"}
+              onClick={() => {
+                const isBlind = businessProfile.enableBlindCashClose && authUser.role === "operator";
+                setCashAmount(cash ? (isBlind ? "" : String(cashSummary?.expected_amount ?? cash.opening_amount)) : "0");
+                setCashError("");
+                setShowCash(true);
+              }}
+              title={cash ? "Clique para fechar o caixa ou lançar sangria/suprimento" : "Clique para abrir o caixa"}
             >
               <span className={`online-dot ${cash ? "" : "offline-dot"}`} />
-              {cash ? `Caixa aberto · ${money(cashSummary?.expected_amount ?? cash.opening_amount)}` : "Abrir caixa"}
+              {cash
+                ? (businessProfile.enableBlindCashClose && authUser.role === "operator"
+                    ? "Caixa aberto · Conferência cega"
+                    : `Caixa aberto · ${money(cashSummary?.expected_amount ?? cash.opening_amount)}`)
+                : "Abrir caixa"}
             </button>
             <button className="icon-btn" title="Etiquetas pendentes" onClick={() => { setLabelInitialTab("pending"); setPage("Etiquetas"); }}>
               <Bell size={18} />
@@ -1469,12 +1562,22 @@ export default function App() {
           </div>
         </header>
 
-        {notice && <div className="toast"><Check size={16} />{notice}<button onClick={() => setNotice("")}><X size={15} /></button></div>}
+        {notice && (() => {
+          const isErr = /erro|falha|inválid|não foi possível|não encontrad|sem permissão|insuficiente|bloquead|excede|rejeitad/i.test(notice);
+          const isWarn = !isErr && /atenção|aviso|ambígu|contingência|pendente/i.test(notice);
+          return (
+            <div className={`toast ${isErr ? "toast-error" : isWarn ? "toast-warn" : ""}`} role="status" aria-live="polite">
+              {isErr || isWarn ? <AlertTriangle size={16} /> : <Check size={16} />}
+              <span>{notice}</span>
+              <button type="button" aria-label="Fechar aviso" onClick={() => setNotice("")}><X size={15} /></button>
+            </div>
+          );
+        })()}
 
         {page === "Visão geral" && (
           <section className="content">
             <div className="welcome">
-              <div><span className="eyebrow">PAINEL DE CONTROLE</span><h2>Bom dia, {authUser.name}. Vamos vender?</h2><p>Acompanhe faturamento, caixa, alertas e estoque da sua loja em um só lugar.</p></div>
+              <div><span className="eyebrow">PAINEL DE CONTROLE</span><h2>{new Date().getHours() < 12 ? "Bom dia" : new Date().getHours() < 18 ? "Boa tarde" : "Boa noite"}, {authUser.name}. Vamos vender?</h2><p>Acompanhe faturamento, caixa, alertas e estoque da sua loja em um só lugar.</p></div>
               <button className="primary" onClick={() => setPage("Frente de caixa")}><ShoppingCart size={17} /> Abrir frente de caixa</button>
             </div>
             {(lowStockCount > 0 || contingencyCount > 0 || overduePayablesCount > 0 || pendingLabelsCount > 0) && (
@@ -1573,396 +1676,63 @@ export default function App() {
         )}
 
         {page === "Frente de caixa" && (
-          <section className="content pos-layout">
-            <div className="pos-products">
-              <div className="section-head">
-                <div><h2>Selecionar produtos</h2><p>Busque pelo nome, SKU ou bipe com leitor (suporta <code>QTD*Código</code>).</p></div>
-                <div className="pos-head-actions">
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => {
-                      const next = posDensity === "touch" ? "dense" : "touch";
-                      setPosDensity(next);
-                      try { window.localStorage.setItem(POS_DENSITY_KEY, next); } catch {}
-                    }}
-                    title="Alternar entre Modo Touch (cards) e Modo Denso (lista rápida)"
-                  >
-                    {posDensity === "touch" ? <List size={15} /> : <LayoutGrid size={15} />}
-                    {posDensity === "touch" ? "Lista densa" : "Cards touch"}
-                  </button>
-                  {heldSales.length > 0 && (
-                    <button className="secondary" onClick={() => setShowHeldList(true)}>
-                      <PauseCircle size={15} /> Em espera ({heldSales.length})
-                    </button>
-                  )}
-                  <span className="count-pill">{filteredPosProducts.length} itens</span>
-                </div>
-              </div>
-              <div className="shortcut-bar">
-                <span><kbd>F2</kbd> Buscar</span>
-                <span><kbd>F4</kbd> Finalizar</span>
-                <span><kbd>F8</kbd> Desconto</span>
-                <span><kbd>F9</kbd> {cart.length ? "Pausar venda" : "Ver espera"}</span>
-                <span><kbd>2*SKU</kbd> Multiplicador</span>
-                <button
-                  type="button"
-                  className="shortcut-help-btn"
-                  onClick={() => {
-                    const next = !scannerSound;
-                    setScannerSound(next);
-                    try { window.localStorage.setItem(POS_SOUND_KEY, next ? "on" : "off"); } catch {}
-                  }}
-                  title={scannerSound ? "Desativar som do leitor" : "Ativar som do leitor"}
-                >
-                  {scannerSound ? <Volume2 size={13} /> : <VolumeX size={13} />} Som
-                </button>
-                <button type="button" className="shortcut-help-btn" onClick={() => setShowShortcutsModal(true)} title="Ver todos os atalhos (F1 ou ?)">
-                  <Keyboard size={13} /> Atalhos <kbd>F1</kbd>
-                </button>
-              </div>
-              <div className="searchbox">
-                <Search size={18} />
-                <input
-                  ref={searchInputRef}
-                  autoFocus
-                  placeholder="Buscar produto, bipar código ou digitar 2*código..."
-                  value={search}
-                  onChange={(e) => setSearch(sanitizeSearchQuery(e.target.value))}
-                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleBarcodeOrSearchEnter(); } }}
-                />
-                {search && <button type="button" className="icon-btn" onClick={() => setSearch("")}><X size={15} /></button>}
-              </div>
-              <div className="category-pills">
-                {categories.map((cat) => (
-                  <button key={cat} type="button" className={`cat-pill ${posCategory === cat ? "active" : ""}`} onClick={() => setPosCategory(cat)}>
-                    {cat}
-                  </button>
-                ))}
-              </div>
-              <div className={`product-grid ${posDensity === "dense" ? "dense-mode" : ""}`}>
-                {filteredPosProducts.map((p) => {
-                  const isService = p.item_type === "service";
-                  const outOfStock = !isService && p.stock <= 0;
-                  return (
-                    <button key={p.id} className="product-card" onClick={() => addToCart(p)} disabled={outOfStock}>
-                      <div className="product-card-top">
-                        {businessProfile.enableProductPhotos && p.image_data ? (
-                          <img src={p.image_data} alt={p.name} className="product-thumb" />
-                        ) : (
-                          <div className="product-icon"><Barcode size={20} /></div>
-                        )}
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                          {isService && <span className="variant-chip">Serviço</span>}
-                          {p.item_type === "kit" && <span className="variant-chip">Kit</span>}
-                          {(p.size || p.color) && <span className="variant-chip">{[p.size, p.color].filter(Boolean).join(" · ")}</span>}
-                        </div>
-                      </div>
-                      <b>{p.name}</b>
-                      <span>{p.sku}{p.wholesale_min_qty && p.wholesale_price ? ` · Atac. ${p.wholesale_min_qty}+: ${money(p.wholesale_price)}` : ""}</span>
-                      <div>
-                        <strong>{money(p.price)}</strong>
-                        <small className={!isService && p.stock <= lowStockThreshold ? "warning" : ""}>
-                          {isService ? "Serviço" : `${p.stock} ${p.unit || "un."}`}
-                        </small>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="cart-panel">
-              <div className="cart-title">
-                <div><h2>Venda atual</h2><p>{cartCount} item(ns)</p></div>
-                <div className="actions-cell">
-                  {businessProfile.enableQuotes && (
-                    <button
-                      className="icon-btn"
-                      disabled={!cart.length}
-                      onClick={async () => {
-                        const cust = customers.find((c) => c.id === selectedCustomerId);
-                        const saved = await window.smkon.saveQuote({
-                          customerId: cust?.id,
-                          customerName: cust?.name || "Cliente avulso",
-                          customerPhone: cust?.phone || undefined,
-                          items: cart.map((i) => ({ productId: i.product.id, productName: i.product.name, sku: i.product.sku, quantity: i.quantity, unitPrice: resolveEffectiveUnitPrice(i.product, i.quantity), discountAmount: i.discountAmount })),
-                          discountAmount: cartDiscountAmount,
-                          notes: saleNotes || undefined
-                        });
-                        setNotice(`Orçamento #${saved.number} salvo! Acesse em Orçamentos.`);
-                      }}
-                      title="Salvar carrinho como Orçamento / Pré-Venda"
-                    >
-                      <FileText size={16} />
-                    </button>
-                  )}
-                  <button className="icon-btn" disabled={!cart.length} onClick={() => setShowHoldPrompt(true)} title="Pausar venda (F9)"><PauseCircle size={17} /></button>
-                  <button
-                    className="icon-btn"
-                    disabled={!cart.length}
-                    onClick={() => {
-                      if (!window.confirm(`Limpar ${cartCount} item(ns) do carrinho atual?`)) return;
-                      clearCartSnapshot();
-                      idempotencyKeyRef.current = generateIdempotencyKey();
-                      setCart([]); setSaleDiscountInput(""); setCashReceivedInput(""); setFirstAmount(""); setSplitEnabled(false);
-                    }}
-                    title="Limpar carrinho"
-                  >
-                    <X size={18} />
-                  </button>
-                </div>
-              </div>
-
-              <div className="cart-customer-row">
-                <select value={selectedCustomerId} onChange={(e) => setSelectedCustomerId(e.target.value)}>
-                  <option value="">Cliente avulso (não identificado)</option>
-                  {customers.map((c) => <option key={c.id} value={c.id}>{c.name}{c.document ? ` · ${c.document}` : ""}</option>)}
-                </select>
-                <button type="button" className="icon-btn" title="Cadastrar cliente rápido" onClick={() => setCustomerModal({ open: true, linkToCart: true })}>
-                  <UserPlus size={16} />
-                </button>
-              </div>
-
-              <div className="cart-items">
-                {cart.length === 0 ? <Empty text="Adicione produtos para iniciar a venda." /> : cart.map((i) => {
-                  const activeUnit = resolveEffectiveUnitPrice(i.product, i.quantity);
-                  const wholesaleApplied = activeUnit !== i.product.price;
-                  const gross = fromCents(calcLineGrossCents(activeUnit, i.quantity));
-                  const net = fromCents(calcLineNetCents(i));
-                  const isEditingDisc = editingCartItemId === i.product.id;
-                  return (
-                    <div className="cart-row" key={i.product.id}>
-                      <div className="cart-product">
-                        <b>{i.product.name} {wholesaleApplied && <span className="pill pill-ok" style={{ padding: "1px 6px", fontSize: 10 }}>Atacado</span>}</b>
-                        <span>{money(activeUnit)} / {i.product.unit || "un."}{(i.product.size || i.product.color) ? ` · ${[i.product.size, i.product.color].filter(Boolean).join("/")}` : ""}</span>
-                        <div className="qty">
-                          <button onClick={() => changeQty(i.product.id, -1)}>−</button>
-                          <b>{i.quantity}</b>
-                          <button onClick={() => changeQty(i.product.id, 1)}>+</button>
-                          <button
-                            type="button"
-                            className={`disc-chip ${i.discountAmount > 0 ? "active" : ""}`}
-                            onClick={() => setEditingCartItemId(isEditingDisc ? null : i.product.id)}
-                            title="Desconto no item"
-                          >
-                            <Tag size={11} /> {i.discountAmount > 0 ? `-${money(i.discountAmount)}` : "Desc."}
-                          </button>
-                        </div>
-                        {isEditingDisc && (
-                          <div className="inline-item-discount">
-                            <input
-                              type="number"
-                              min="0"
-                              max={gross}
-                              step="0.01"
-                              value={i.discountAmount || ""}
-                              placeholder="Desconto R$"
-                              onChange={(e) => updateItemDiscount(i.product.id, e.target.value)}
-                            />
-                          </div>
-                        )}
-                      </div>
-                      <div className="cart-row-right">
-                        <strong>{money(net)}</strong>
-                        {i.discountAmount > 0 && <small className="strike">{money(gross)}</small>}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="cart-footer">
-                <div className="discount-bar">
-                  <div className="discount-type-toggle">
-                    <button type="button" className={saleDiscountType === "value" ? "active" : ""} onClick={() => setSaleDiscountType("value")}>R$</button>
-                    <button type="button" className={saleDiscountType === "percent" ? "active" : ""} onClick={() => setSaleDiscountType("percent")}>%</button>
-                  </div>
-                  <input
-                    ref={discountInputRef}
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={saleDiscountInput}
-                    onChange={(e) => setSaleDiscountInput(e.target.value)}
-                    placeholder={saleDiscountType === "percent" ? "Desconto % (F8)" : "Desconto R$ (F8)"}
-                  />
-                  {cartDiscountAmount > 0 && <span className="discount-preview">-{money(cartDiscountAmount)}</span>}
-                </div>
-
-                <div className="payment-methods-grid">
-                  {(businessProfile.enableReceivablesFiado ? [...PAYMENT_METHODS, "Crediário"] : [...PAYMENT_METHODS]).map((m, idx) => (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`pay-pill ${payment === m ? "active" : ""}`}
-                      onClick={() => { setPayment(m); if (m !== "Dinheiro" && !splitEnabled) setCashReceivedInput(""); }}
-                      title={idx < 4 ? `Alt+${idx + 1}` : m}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-
-                <label className="split-toggle">
-                  <input
-                    type="checkbox"
-                    checked={splitEnabled}
-                    onChange={(e) => {
-                      const on = e.target.checked;
-                      setSplitEnabled(on);
-                      if (on) {
-                        const half = (cartTotal / 2).toFixed(2);
-                        const rest = Math.max(0, cartTotal - Number(half)).toFixed(2);
-                        setMultiPayments([
-                          { id: "p1", method: payment, amountInput: half },
-                          { id: "p2", method: payment === "Dinheiro" ? "PIX" : "Dinheiro", amountInput: rest }
-                        ]);
-                      } else {
-                        setMultiPayments([]);
-                      }
-                    }}
-                  />
-                  Pagamento múltiplo (2, 3 ou mais formas)
-                </label>
-
-                {usingMulti && (
-                  <div className="split-fields">
-                    {multiPayments.map((entry, idx) => (
-                      <div key={entry.id} style={{ display: "grid", gridTemplateColumns: "1fr 110px 28px", gap: 6, alignItems: "center" }}>
-                        <select
-                          value={entry.method}
-                          onChange={(e) => setMultiPayments((prev) => prev.map((it, i) => i === idx ? { ...it, method: e.target.value } : it))}
-                        >
-                          {ALL_PAYMENT_METHODS.map((m) => <option key={m} value={m}>{m}</option>)}
-                        </select>
-                        <input
-                          type="number"
-                          min="0.01"
-                          step="0.01"
-                          value={entry.amountInput}
-                          onChange={(e) => setMultiPayments((prev) => prev.map((it, i) => i === idx ? { ...it, amountInput: e.target.value } : it))}
-                          placeholder="0,00"
-                        />
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          style={{ width: 28, height: 28 }}
-                          disabled={multiPayments.length <= 2}
-                          onClick={() => setMultiPayments((prev) => prev.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    ))}
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <button
-                        type="button"
-                        className="text-btn"
-                        onClick={() => setMultiPayments((prev) => [...prev, { id: `p${Date.now()}`, method: "PIX", amountInput: multiSummary.remainingAmount.toFixed(2) }])}
-                      >
-                        <PlusCircle size={13} style={{ verticalAlign: "middle" }} /> Adicionar forma
-                      </button>
-                      <span className={`change-line ${multiSummary.remainingCents > 0 || multiSummary.overpaidCents > 0 ? "warning" : ""}`}>
-                        {multiSummary.overpaidCents > 0
-                          ? <>Excedente <b>{money(multiSummary.overpaidAmount)}</b></>
-                          : <>Restante <b>{money(multiSummary.remainingAmount)}</b></>}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {cashPaymentPortion > 0 && (
-                  <div className="cash-tender-box">
-                    <label>
-                      Valor recebido em dinheiro (R$)
-                      <input
-                        type="number"
-                        min={cashPaymentPortion}
-                        step="0.01"
-                        value={cashReceivedInput}
-                        onChange={(e) => setCashReceivedInput(e.target.value)}
-                        placeholder={cashPaymentPortion.toFixed(2)}
-                      />
-                    </label>
-                    <div className="quick-bills">
-                      {quickCashBills.map((bill, idx) => (
-                        <button key={bill} type="button" onClick={() => setCashReceivedInput(bill.toFixed(2))}>
-                          {idx === 0 ? "Exato" : `R$ ${bill}`}
-                        </button>
-                      ))}
-                    </div>
-                    {parsedCashReceived !== null && (
-                      <div className={`change-line ${cashInsufficient ? "warning" : ""}`}>
-                        <span>{cashInsufficient ? "Falta" : "Troco"}</span>
-                        <b>{cashInsufficient ? money(cashChangeState.missingAmount) : money(cashChangePreview)}</b>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {pixPaymentPortion > 0 && (
-                  <button type="button" className="secondary pix-trigger" onClick={showPixQr}>
-                    <QrCode size={15} /> {payIntegrations.pix_provider !== "static"
-                      ? `Cobrar PIX Dinâmico (${money(pixPaymentPortion)})`
-                      : storeSettings?.pix_key
-                        ? `Gerar QR Code PIX (${money(pixPaymentPortion)})`
-                        : "Configurar chave PIX para QR Code"}
-                  </button>
-                )}
-
-                {(payment === "Débito" || payment === "Crédito" || (splitEnabled && (secondPayment === "Débito" || secondPayment === "Crédito"))) && cartTotal > 0 && (
-                  <div className="cash-tender-box">
-                    <div className="form-grid" style={{ gap: 7 }}>
-                      <label>Bandeira
-                        <select value={cardBrand} onChange={(e) => setCardBrand(e.target.value)}>
-                          <option value="">Opcional</option>
-                          {CARD_BRANDS.map((brand) => <option key={brand} value={brand}>{brand}</option>)}
-                        </select>
-                      </label>
-                      {(payment === "Crédito" || (splitEnabled && secondPayment === "Crédito")) ? (
-                        <label>Parcelas
-                          <select value={cardInstallments} onChange={(e) => setCardInstallments(e.target.value)}>
-                            {Array.from({ length: 12 }, (_, i) => <option key={i + 1} value={String(i + 1)}>{i + 1}x</option>)}
-                          </select>
-                        </label>
-                      ) : (
-                        <label>NSU / Aut.
-                          <input value={cardNsu} onChange={(e) => setCardNsu(e.target.value)} placeholder="Opcional" />
-                        </label>
-                      )}
-                    </div>
-                    {(payment === "Crédito" || (splitEnabled && secondPayment === "Crédito")) && (
-                      <label>NSU / Código de autorização
-                        <input value={cardNsu} onChange={(e) => setCardNsu(e.target.value)} placeholder="Opcional (comprovante maquininha)" />
-                      </label>
-                    )}
-                    {payIntegrations.tef_provider === "mercadopago_point" && !splitEnabled && (payment === "Débito" || payment === "Crédito") && (
-                      <button type="button" className="secondary pix-trigger" style={{ marginTop: 2 }} onClick={startPointCheckout}>
-                        <CreditCard size={14} /> Enviar p/ Maquininha Point ({money(cartTotal)})
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <div className="total-line">
-                  <div>
-                    <span>Total{cartDiscountAmount > 0 ? ` (desc. ${money(cartDiscountAmount)})` : ""}</span>
-                  </div>
-                  <b>{money(cartTotal)}</b>
-                </div>
-
-                <button
-                  className="primary checkout"
-                  disabled={!cart.length || busy || cashInsufficient || (usingMulti ? !multiSummary.isValid : (splitEnabled && !splitSummary.isValid))}
-                  onClick={() => checkout()}
-                >
-                  <CreditCard size={18} />{busy ? "Processando..." : "Finalizar venda (F4)"}
-                </button>
-                {!cash && <p className="helper warning">Abra o caixa antes de finalizar uma venda.</p>}
-              </div>
-            </div>
-          </section>
+          <PosFullscreen
+            authUserName={authUser.name}
+            storeName={storeSettings?.store_name || "SMKON PDV"}
+            cashOpen={Boolean(cash)}
+            themeMode={themeMode}
+            onToggleTheme={() => setThemeMode((t) => t === "light" ? "dark" : t === "dark" ? "contrast" : "light")}
+            products={products}
+            customers={customers}
+            sales={sales}
+            cart={cart}
+            cartCount={cartCount}
+            itemsSubtotal={itemsSubtotal}
+            cartTotal={cartTotal}
+            cartTotalCents={cartTotalCents}
+            saleDiscountType={saleDiscountType}
+            saleDiscountInput={saleDiscountInput}
+            onSaleDiscountTypeChange={setSaleDiscountType}
+            onSaleDiscountInputChange={setSaleDiscountInput}
+            selectedCustomerId={selectedCustomerId}
+            onSelectCustomer={setSelectedCustomerId}
+            payment={payment}
+            onSelectPayment={setPayment}
+            splitEnabled={splitEnabled}
+            secondPayment={secondPayment}
+            firstAmount={firstAmount}
+            onSplitChange={handleSplitChange}
+            onFirstAmountChange={setFirstAmount}
+            cashReceivedInput={cashReceivedInput}
+            onCashReceivedChange={setCashReceivedInput}
+            cashPaymentPortion={cashPaymentPortion}
+            cashChangePreview={cashChangePreview}
+            cashMissingAmount={cashChangeState.missingAmount}
+            cashInsufficient={cashInsufficient}
+            pixPaymentPortion={pixPaymentPortion}
+            usingMulti={usingMulti}
+            multiValid={multiSummary.isValid}
+            splitValid={splitSummary.isValid}
+            enableReceivablesFiado={businessProfile.enableReceivablesFiado}
+            enableProductPhotos={businessProfile.enableProductPhotos}
+            enableWeightedScale={businessProfile.enableWeightedScale}
+            scaleBarcodeMode={businessProfile.scaleBarcodeMode}
+            scannerSound={scannerSound}
+            nextSaleNumber={nextSaleNumber}
+            busy={busy}
+            shortcutsBlocked={anyModalOpen}
+            onAddToCart={addToCart}
+            onChangeQty={changeQty}
+            onRemoveItem={removeCartItem}
+            onUpdateItemDiscount={updateItemDiscount}
+            onCheckout={() => { void checkout(); }}
+            onRequestClearCart={requestClearCart}
+            onPixQr={showPixQr}
+            onNavigate={setPage}
+            onOpenSale={openSaleDetails}
+            onPrintSale={printSaleReceiptById}
+            onNotify={setNotice}
+          />
         )}
 
         {page === "Etiquetas" && (
@@ -2293,7 +2063,25 @@ export default function App() {
                 <div><h3>Backup do banco local</h3><p>Gere uma cópia consistente do banco SQLite para guardar em local seguro.</p></div>
                 <div className="actions-cell">
                   <button className="secondary" onClick={async () => { try { const result = await window.smkon.backupDatabase(); setNotice(result.canceled ? "Backup cancelado." : "Backup salvo com sucesso."); } catch (e) { setNotice(e instanceof Error ? e.message : "Falha no backup."); } }}><ClipboardList size={16} /> Exportar backup</button>
-                  <button className="secondary" onClick={async () => { if (!window.confirm("Restaurar um backup substitui os dados atuais. Será criada uma cópia de segurança automática antes da troca. Continuar?")) return; try { await window.smkon.restoreDatabase(); } catch (e) { setNotice(e instanceof Error ? e.message : "Falha ao restaurar backup."); } }}><ClipboardList size={16} /> Restaurar backup</button>
+                  <button
+                    className="secondary"
+                    onClick={() => setConfirmState({
+                      title: "Restaurar backup",
+                      message: "Restaurar um backup substitui os dados atuais. Será criada uma cópia de segurança automática antes da troca. Continuar?",
+                      confirmLabel: "Restaurar",
+                      danger: true,
+                      onConfirm: async () => {
+                        setConfirmState(null);
+                        try {
+                          await window.smkon.restoreDatabase();
+                          await refresh();
+                          setNotice("Backup restaurado com sucesso.");
+                        } catch (e) {
+                          setNotice(e instanceof Error ? e.message : "Falha ao restaurar backup.");
+                        }
+                      }
+                    })}
+                  ><ClipboardList size={16} /> Restaurar backup</button>
                 </div>
               </div>
             )}
@@ -2433,7 +2221,7 @@ export default function App() {
           </section>
         )}
 
-        {page === "Compras" && authUser.role === "admin" && (
+        {page === "Compras" && (authUser.role === "admin" || authUser.role === "manager") && (
           <section className="content">
             <div className="section-head">
               <div><h2>Entrada de mercadorias</h2><p>Registre compras recebidas, atualize o estoque e mantenha o custo médio dos produtos.</p></div>
@@ -2501,7 +2289,7 @@ export default function App() {
                                 ? <button className="table-action print-action" onClick={() => window.smkon.printDanfe(fdoc.id).then(() => setNotice("DANFE NFC-e enviado.")).catch((e) => setNotice(e.message))}>DANFE</button>
                                 : <button className="table-action print-action" onClick={async () => { try { const doc = await window.smkon.emitNfce(s.id); await refresh(); setNotice(doc.status === "authorized" ? `NFC-e #${doc.number} autorizada!` : `NFC-e #${doc.number}: ${doc.x_motivo}`); } catch (e) { setNotice(e instanceof Error ? e.message : "Erro ao emitir NFC-e."); } }}>NFC-e</button>;
                             })()}
-                            {authUser.role === "admin" && <button className="table-action" onClick={() => setCancelSaleTarget(s)}>Cancelar</button>}
+                            {(authUser.role === "admin" || authUser.role === "manager") && <button className="table-action" onClick={() => setCancelSaleTarget(s)}>Cancelar</button>}
                           </>
                         )}
                       </td>
@@ -2548,28 +2336,34 @@ export default function App() {
                 customers={customers}
                 onNotify={setNotice}
                 onBillServiceOrder={async (os: ServiceOrderRecord) => {
-                  const sku = `OS-${os.number}`;
-                  let prod = products.find((p) => p.sku === sku);
-                  if (!prod) {
-                    prod = await window.smkon.saveProduct({
-                      name: `OS #${os.number} · ${os.device_label}`,
-                      sku,
-                      category: "Serviços",
-                      price: os.total_amount,
-                      cost: 0,
-                      stock: 0,
-                      unit: "SV",
-                      item_type: "service",
-                      warranty_days: os.warranty_days
-                    });
-                    await refresh();
+                  try {
+                    const sku = `OS-${os.number}`;
+                    let prod = products.find((p) => p.sku === sku);
+                    if (!prod || Math.abs(prod.price - os.total_amount) > 0.001) {
+                      prod = await window.smkon.saveProduct({
+                        id: prod?.id,
+                        name: `OS #${os.number} · ${os.device_label}`,
+                        sku,
+                        category: "Serviços",
+                        price: os.total_amount,
+                        cost: 0,
+                        stock: 0,
+                        unit: "SV",
+                        item_type: "service",
+                        warranty_days: os.warranty_days
+                      });
+                      await refresh();
+                    }
+                    setCart([{ product: prod, quantity: 1, discountAmount: 0 }]);
+                    if (os.customer_id) setSelectedCustomerId(os.customer_id);
+                    setSaleNotes(`Faturamento OS #${os.number} · ${os.device_label}`);
+                    setActiveServiceOrderToDeliver(os);
+                    idempotencyKeyRef.current = generateIdempotencyKey();
+                    setPage("Frente de caixa");
+                    setNotice(`OS #${os.number} enviada ao caixa!`);
+                  } catch (e) {
+                    setNotice(e instanceof Error ? e.message : "Erro ao enviar OS para o caixa.");
                   }
-                  setCart([{ product: prod, quantity: 1, discountAmount: 0 }]);
-                  if (os.customer_id) setSelectedCustomerId(os.customer_id);
-                  setSaleNotes(`Faturamento OS #${os.number} · ${os.device_label}`);
-                  idempotencyKeyRef.current = generateIdempotencyKey();
-                  setPage("Frente de caixa");
-                  setNotice(`OS #${os.number} enviada ao caixa!`);
                 }}
               />
             </Suspense>
@@ -2621,7 +2415,7 @@ export default function App() {
           </ErrorBoundary>
         )}
 
-        {page === "Universal & Licença" && (
+        {page === "Universal & Licença" && (authUser.role === "admin" || authUser.role === "manager") && (
           <ErrorBoundary scope="Central Universal">
             <Suspense fallback={<div className="content"><p className="muted">Carregando Central Universal...</p></div>}>
               <UniversalControlView
@@ -2797,22 +2591,22 @@ export default function App() {
       {auditLogsModal && <AuditLogModal logs={auditLogsModal} onClose={() => setAuditLogsModal(null)} />}
 
       {paymentTarget && (
-        <div className="modal-backdrop">
+        <ModalBackdrop onClose={() => { if (!paymentBusy) { setPaymentTarget(null); setPaymentError(""); } }}>
           <form className="modal small-modal" onSubmit={submitPayablePayment}>
-            <div className="modal-head"><div><h2>Registrar pagamento</h2><p>Compra #{paymentTarget.purchase_number} · parcela {paymentTarget.installment_number} · {paymentTarget.supplier_name}</p></div><button type="button" className="icon-btn" onClick={() => setPaymentTarget(null)}><X /></button></div>
+            <div className="modal-head"><div><h2>Registrar pagamento</h2><p>Compra #{paymentTarget.purchase_number} · parcela {paymentTarget.installment_number} · {paymentTarget.supplier_name}</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={() => { if (!paymentBusy) { setPaymentTarget(null); setPaymentError(""); } }}><X /></button></div>
             <div className="payment-balance"><span>Saldo desta parcela</span><b>{money(paymentTarget.balance)}</b></div>
             <label>Valor pago (R$)<input required autoFocus type="number" min="0.01" max={paymentTarget.balance} step="0.01" value={paymentForm.amount} onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })} /></label>
             <div className="form-grid"><label>Forma de pagamento<select value={paymentForm.method} onChange={(e) => setPaymentForm({ ...paymentForm, method: e.target.value })}><option>PIX</option><option>Dinheiro</option><option>Cartão</option><option>Transferência</option><option>Boleto</option><option>Outro</option></select></label><label>Data do pagamento<input required type="date" value={paymentForm.paymentDate} onChange={(e) => setPaymentForm({ ...paymentForm, paymentDate: e.target.value })} /></label></div>
             {paymentError && <div className="form-error">{paymentError}</div>}
-            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setPaymentTarget(null)} disabled={paymentBusy}>Cancelar</button><button className="primary" disabled={paymentBusy}>{paymentBusy ? "Salvando..." : "Confirmar pagamento"}</button></div>
+            <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setPaymentTarget(null); setPaymentError(""); }} disabled={paymentBusy}>Cancelar</button><button className="primary" disabled={paymentBusy}>{paymentBusy ? "Salvando..." : "Confirmar pagamento"}</button></div>
           </form>
-        </div>
+        </ModalBackdrop>
       )}
 
       {showPurchaseForm && (
-        <div className="modal-backdrop">
+        <ModalBackdrop onClose={() => { if (!purchaseBusy) setShowPurchaseForm(false); }}>
           <form className="modal purchase-modal" onSubmit={submitPurchase}>
-            <div className="modal-head"><div><h2>Registrar compra</h2><p>Informe o fornecedor, os produtos recebidos e o vencimento.</p></div><button type="button" className="icon-btn" onClick={() => setShowPurchaseForm(false)}><X /></button></div>
+            <div className="modal-head"><div><h2>Registrar compra</h2><p>Informe o fornecedor, os produtos recebidos e o vencimento.</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={() => { if (!purchaseBusy) setShowPurchaseForm(false); }}><X /></button></div>
             <div className="form-grid"><label>Fornecedor<select required value={purchaseSupplierId} onChange={(e) => setPurchaseSupplierId(e.target.value)}>{suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label><label>Quantidade de parcelas<select value={purchaseInstallmentCount} onChange={(e) => setPurchaseInstallmentCount(e.target.value)}>{Array.from({ length: 36 }, (_, i) => <option key={i + 1} value={String(i + 1)}>{i + 1}x</option>)}</select></label><label className="full-field">Primeiro vencimento<input required type="date" value={purchaseDueDate} onChange={(e) => setPurchaseDueDate(e.target.value)} /></label></div>
             <div className="purchase-lines-head"><div><b>Produtos recebidos</b><span>{purchaseItems.length} linha(s)</span></div><button type="button" className="secondary" onClick={addPurchaseItem} disabled={purchaseItems.length >= products.length}><Plus size={15} /> Adicionar produto</button></div>
             <div className="purchase-lines">
@@ -2834,35 +2628,35 @@ export default function App() {
             {purchaseError && <div className="form-error">{purchaseError}</div>}
             <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowPurchaseForm(false)} disabled={purchaseBusy}>Cancelar</button><button className="primary" disabled={purchaseBusy || !purchaseItems.length}>{purchaseBusy ? "Registrando..." : "Confirmar recebimento"}</button></div>
           </form>
-        </div>
+        </ModalBackdrop>
       )}
 
       {showOperatorForm && (
-        <div className="modal-backdrop">
+        <ModalBackdrop onClose={() => { if (!operatorBusy) setShowOperatorForm(false); }}>
           <form className="modal small-modal" onSubmit={saveOperator}>
-            <div className="modal-head"><div><h2>Novo usuário</h2><p>Crie um acesso individual para este terminal.</p></div><button type="button" className="icon-btn" onClick={() => setShowOperatorForm(false)}><X /></button></div>
-            <label>Nome<input required autoFocus value={operatorForm.name} onChange={(e) => setOperatorForm({ ...operatorForm, name: e.target.value })} /></label>
+            <div className="modal-head"><div><h2>Novo usuário</h2><p>Crie um acesso individual para este terminal.</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={() => { if (!operatorBusy) setShowOperatorForm(false); }}><X /></button></div>
+            <label>Nome<input required autoFocus maxLength={120} value={operatorForm.name} onChange={(e) => setOperatorForm({ ...operatorForm, name: e.target.value })} /></label>
             <label>PIN numérico (6 a 12 dígitos)<input required type="password" inputMode="numeric" minLength={6} maxLength={12} value={operatorForm.pin} onChange={(e) => setOperatorForm({ ...operatorForm, pin: e.target.value.replace(/\D/g, "") })} /></label>
             <label>Perfil<select value={operatorForm.role} onChange={(e) => setOperatorForm({ ...operatorForm, role: e.target.value as "admin" | "manager" | "operator" })}><option value="operator">Funcionário (Operador)</option><option value="manager">Gerente de Unidade</option><option value="admin">Administrador</option></select></label>
-            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowOperatorForm(false)}>Cancelar</button><button className="primary">Criar usuário</button></div>
+            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowOperatorForm(false)} disabled={operatorBusy}>Cancelar</button><button className="primary" disabled={operatorBusy}>{operatorBusy ? "Criando..." : "Criar usuário"}</button></div>
           </form>
-        </div>
+        </ModalBackdrop>
       )}
 
       {pinResetTarget && (
-        <div className="modal-backdrop">
+        <ModalBackdrop onClose={() => { if (!pinResetBusy) setPinResetTarget(null); }}>
           <form className="modal small-modal" onSubmit={saveResetPin}>
-            <div className="modal-head"><div><h2>Redefinir PIN</h2><p>Novo código de acesso para {pinResetTarget.name}.</p></div><button type="button" className="icon-btn" onClick={() => setPinResetTarget(null)}><X /></button></div>
+            <div className="modal-head"><div><h2>Redefinir PIN</h2><p>Novo código de acesso para {pinResetTarget.name}.</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={() => { if (!pinResetBusy) setPinResetTarget(null); }}><X /></button></div>
             <label>Novo PIN (6 a 12 dígitos)<input required autoFocus type="password" inputMode="numeric" minLength={6} maxLength={12} value={newOperatorPin} onChange={(e) => setNewOperatorPin(e.target.value.replace(/\D/g, ""))} /></label>
-            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setPinResetTarget(null)}>Cancelar</button><button className="primary">Salvar novo PIN</button></div>
+            <div className="modal-actions"><button type="button" className="secondary" onClick={() => setPinResetTarget(null)} disabled={pinResetBusy}>Cancelar</button><button className="primary" disabled={pinResetBusy}>{pinResetBusy ? "Salvando..." : "Salvar novo PIN"}</button></div>
           </form>
-        </div>
+        </ModalBackdrop>
       )}
 
       {showProduct && (
-        <div className="modal-backdrop">
+        <ModalBackdrop onClose={() => { setShowProduct(false); setEditingProductId(null); }}>
           <form className="modal" onSubmit={saveProduct}>
-            <div className="modal-head"><div><h2>{editingProductId ? "Editar produto" : "Novo produto"}</h2><p>Atualize cadastro, preço, estoque e variações.</p></div><button type="button" className="icon-btn" onClick={() => { setShowProduct(false); setEditingProductId(null); }}><X /></button></div>
+            <div className="modal-head"><div><h2>{editingProductId ? "Editar produto" : "Novo produto"}</h2><p>Atualize cadastro, preço, estoque e variações.</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={() => { setShowProduct(false); setEditingProductId(null); }}><X /></button></div>
             <label>Nome do produto<input required value={productForm.name} onChange={(e) => setProductForm({ ...productForm, name: e.target.value })} /></label>
             <div className="form-grid">
               <label>SKU<input required value={productForm.sku} onChange={(e) => setProductForm({ ...productForm, sku: e.target.value })} /></label>
@@ -2872,7 +2666,11 @@ export default function App() {
               <label>Cor<input value={productForm.color} onChange={(e) => setProductForm({ ...productForm, color: e.target.value })} placeholder="Ex.: Preto" /></label>
               <label>Preço de venda<input required type="number" min="0" step="0.01" value={productForm.price} onChange={(e) => setProductForm({ ...productForm, price: e.target.value })} /></label>
               <label>Custo<input type="number" min="0" step="0.01" value={productForm.cost} onChange={(e) => setProductForm({ ...productForm, cost: e.target.value })} /></label>
-              <label>{editingProductId ? "Estoque atual (gerenciado em Estoque)" : "Estoque inicial"}<input disabled={!!editingProductId} type="number" min="0" step="1" value={productForm.stock} onChange={(e) => setProductForm({ ...productForm, stock: e.target.value })} /></label>
+              <label>{editingProductId ? "Estoque atual (gerenciado em Estoque)" : "Estoque inicial"}<input disabled={!!editingProductId} type="number" min="0" step="0.001" value={productForm.stock} onChange={(e) => setProductForm({ ...productForm, stock: e.target.value })} /></label>
+              <label className="split-toggle" style={{ marginTop: 22 }}>
+                <input type="checkbox" checked={productForm.is_weighted} onChange={(e) => setProductForm({ ...productForm, is_weighted: e.target.checked, unit: e.target.checked && productForm.unit === "UN" ? "KG" : productForm.unit })} />
+                Produto pesável (balança / fracionado)
+              </label>
               <label>NCM (8 dígitos · Fiscal)<input maxLength={8} value={productForm.ncm} onChange={(e) => setProductForm({ ...productForm, ncm: e.target.value.replace(/\D/g, "") })} placeholder="61091000" /></label>
               <label>CFOP (4 dígitos · Fiscal)<input maxLength={4} value={productForm.cfop} onChange={(e) => setProductForm({ ...productForm, cfop: e.target.value.replace(/\D/g, "") })} placeholder="5102" /></label>
               <label>CSOSN / CST<input maxLength={3} value={productForm.csosn} onChange={(e) => setProductForm({ ...productForm, csosn: e.target.value.replace(/\D/g, "") })} placeholder="102" /></label>
@@ -2915,14 +2713,14 @@ export default function App() {
             </div>
             <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setShowProduct(false); setEditingProductId(null); }}>Cancelar</button><button className="primary">Salvar produto</button></div>
           </form>
-        </div>
+        </ModalBackdrop>
       )}
 
       {labelProduct && (
-        <div className="modal-backdrop label-modal-backdrop">
+        <ModalBackdrop className="label-modal-backdrop" onClose={() => setLabelProduct(null)}>
           <div className="modal label-modal">
-            <div className="modal-head no-print"><div><h2>Imprimir etiqueta</h2><p>Etiqueta de identificação e preço para o produto selecionado.</p></div><button className="icon-btn" onClick={() => setLabelProduct(null)}><X /></button></div>
-            <div className="label-controls no-print"><label>Quantidade de etiquetas<input type="number" min="1" max="200" value={labelCopies} onChange={(e) => setLabelCopies(e.target.value)} /></label><p>Código CODE128 gerado para leitura por scanners compatíveis.</p><button className="primary" onClick={() => window.print()}>Imprimir etiquetas</button></div>
+            <div className="modal-head no-print"><div><h2>Imprimir etiqueta</h2><p>Etiqueta de identificação e preço para o produto selecionado.</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={() => setLabelProduct(null)}><X /></button></div>
+            <div className="label-controls no-print"><label>Quantidade de etiquetas<input type="number" min="1" max="200" value={labelCopies} onChange={(e) => setLabelCopies(e.target.value)} /></label><p>Código CODE128 gerado para leitura por scanners compatíveis.</p><button className="primary" onClick={() => printProductLabels()}>Imprimir etiquetas</button></div>
             <div className="label-print-area">
               {Array.from({ length: Math.min(200, Math.max(1, Number(labelCopies) || 1)) }, (_, i) => (
                 <div className="product-label" key={i}>
@@ -2936,17 +2734,37 @@ export default function App() {
               ))}
             </div>
           </div>
-        </div>
+        </ModalBackdrop>
       )}
 
       {showCash && (
-        <div className="modal-backdrop">
-          <div className="modal small-modal">
-            <div className="modal-head"><div><h2>{cash ? "Fechar caixa" : "Abrir caixa"}</h2><p>{cash ? (businessProfile.enableBlindCashClose ? "Fechamento cego ativo: informe o valor contado em dinheiro." : `Esperado em dinheiro: ${money(cashSummary?.expected_amount ?? cash.opening_amount)}`) : "Informe o valor inicial em dinheiro."}</p></div><button className="icon-btn" onClick={() => setShowCash(false)}><X /></button></div>
-            <label>{cash ? "Valor contado (R$)" : "Fundo de caixa (R$)"}<input autoFocus type="number" min="0" step="0.01" value={cashAmount} onChange={(e) => setCashAmount(e.target.value)} /></label>
-            <div className="modal-actions"><button className="secondary" onClick={() => setShowCash(false)}>Cancelar</button><button className="primary" onClick={toggleCash}>{cash ? "Fechar caixa" : "Abrir caixa"}</button></div>
-          </div>
-        </div>
+        <ModalBackdrop onClose={closeCashModal}>
+          <form className="modal small-modal" onSubmit={(e) => { e.preventDefault(); toggleCash(); }}>
+            <div className="modal-head"><div><h2>{cash ? "Fechar caixa" : "Abrir caixa"}</h2><p>{cash ? (businessProfile.enableBlindCashClose && authUser.role === "operator" ? "Fechamento cego ativo: informe o valor contado em dinheiro." : `Esperado em dinheiro: ${money(cashSummary?.expected_amount ?? cash.opening_amount)}`) : "Informe o valor inicial em dinheiro."}</p></div><button type="button" className="icon-btn" aria-label="Fechar" onClick={closeCashModal} disabled={cashBusy}><X /></button></div>
+            <label>{cash ? "Valor contado (R$)" : "Fundo de caixa (R$)"}<input autoFocus required type="number" min="0" step="0.01" value={cashAmount} onChange={(e) => setCashAmount(e.target.value)} disabled={cashBusy} /></label>
+            {cashError && <div className="form-error" role="alert">{cashError}</div>}
+            <div className="modal-actions" style={{ justifyContent: "space-between" }}>
+              {cash ? (
+                <button type="button" className="secondary" disabled={cashBusy} onClick={() => { setShowCash(false); setCashError(""); setShowCashMovementModal(true); }}>Sangria / Suprimento</button>
+              ) : <span />}
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="secondary" disabled={cashBusy} onClick={closeCashModal}>Cancelar</button>
+                <button type="submit" className="primary" disabled={cashBusy}>{cashBusy ? "Processando..." : (cash ? "Fechar caixa" : "Abrir caixa")}</button>
+              </div>
+            </div>
+          </form>
+        </ModalBackdrop>
+      )}
+
+      {confirmState && (
+        <ConfirmModal
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel={confirmState.confirmLabel}
+          danger={confirmState.danger}
+          onConfirm={confirmState.onConfirm}
+          onCancel={() => setConfirmState(null)}
+        />
       )}
 
       {showShortcutsModal && <ShortcutsHelpModal onClose={() => setShowShortcutsModal(false)} />}
@@ -2972,7 +2790,9 @@ export default function App() {
           { id: "pos", label: "Ir para Frente de Caixa", hint: "Atendimento", run: () => setPage("Frente de caixa") },
           { id: "theme", label: "Alternar Tema (Claro / Escuro / Contraste)", hint: "Visual", run: () => setThemeMode((t) => t === "light" ? "dark" : t === "dark" ? "contrast" : "light") },
           { id: "shortcuts", label: "Ver Mapa de Atalhos do Caixa", hint: "F1", run: () => setShowShortcutsModal(true) },
-          { id: "universal", label: "Configurar Perfil do Negócio / Importar CSV e XML", hint: "Universal", run: () => setPage("Universal & Licença") }
+          ...(authUser.role === "admin" || authUser.role === "manager"
+            ? [{ id: "universal", label: "Configurar Perfil do Negócio / Importar CSV e XML", hint: "Universal", run: () => setPage("Universal & Licença") }]
+            : [])
         ]}
       />
 

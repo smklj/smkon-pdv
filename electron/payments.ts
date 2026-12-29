@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import https from "node:https";
 
+function localDateIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function httpJson(
   urlStr: string,
   method: "GET" | "POST" | "DELETE",
@@ -58,6 +63,7 @@ export async function createDynamicPixCharge(params: {
   payerEmail?: string | null;
   payerName?: string | null;
   payerDocument?: string | null;
+  externalReference?: string;
 }): Promise<DynamicPixChargeResult> {
   const token = params.accessToken.trim();
   if (!token) throw new Error("Token da API PIX não configurado.");
@@ -65,6 +71,12 @@ export async function createDynamicPixCharge(params: {
   if (!(amount > 0)) throw new Error("Valor inválido para cobrança PIX.");
 
   if (params.provider === "mercadopago") {
+    const emailRaw = (params.payerEmail || "").trim();
+    const safeEmail = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(emailRaw) && !emailRaw.endsWith(".local")
+      ? emailRaw
+      : "pagamentos@smkonpdv.com.br";
+    const expires = new Date(Date.now() + 30 * 60_000).toISOString();
+    const docDigits = (params.payerDocument || "").replace(/\D/g, "");
     const res = await httpJson(
       "https://api.mercadopago.com/v1/payments",
       "POST",
@@ -76,14 +88,16 @@ export async function createDynamicPixCharge(params: {
         transaction_amount: amount,
         description: params.description.slice(0, 120),
         payment_method_id: "pix",
+        external_reference: (params.externalReference || `SMKON-${Date.now()}`).slice(0, 64),
+        date_of_expiration: expires,
         payer: {
-          email: params.payerEmail?.trim() || "cliente@smkonpdv.local",
+          email: safeEmail,
           first_name: params.payerName?.trim() || "Consumidor",
-          ...(params.payerDocument?.replace(/\D/g, "")
+          ...(docDigits.length === 11 || docDigits.length === 14
             ? {
                 identification: {
-                  type: params.payerDocument.replace(/\D/g, "").length === 14 ? "CNPJ" : "CPF",
-                  number: params.payerDocument.replace(/\D/g, "")
+                  type: docDigits.length === 14 ? "CNPJ" : "CPF",
+                  number: docDigits
                 }
               }
             : {})
@@ -100,35 +114,41 @@ export async function createDynamicPixCharge(params: {
       chargeId: String(res.data.id),
       qrCodeText,
       status: res.data.status === "approved" ? "approved" : "pending",
-      expiresAt: res.data.date_of_expiration || null
+      expiresAt: res.data.date_of_expiration || expires
     };
   }
 
-  // Asaas PIX via payment + pixQrCode
+  // Asaas PIX: NEVER grab an arbitrary existing customer!
+  // Search by CPF/CNPJ if provided, otherwise use a dedicated silent "smkon_consumidor_final" customer.
   const baseUrl = params.sandbox ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3";
   const doc = (params.payerDocument || "").replace(/\D/g, "");
   let customerId = "";
-  const custSearch = await httpJson(`${baseUrl}/customers?limit=1${doc ? `&cpfCnpj=${doc}` : ""}`, "GET", { access_token: token });
+  const searchQuery = doc
+    ? `cpfCnpj=${encodeURIComponent(doc)}&limit=1`
+    : `externalReference=smkon_consumidor_final&limit=1`;
+  const custSearch = await httpJson(`${baseUrl}/customers?${searchQuery}`, "GET", { access_token: token });
   if (custSearch.status < 400 && custSearch.data?.data?.[0]?.id) {
     customerId = custSearch.data.data[0].id;
   } else {
     const custCreate = await httpJson(`${baseUrl}/customers`, "POST", { access_token: token }, {
-      name: params.payerName?.trim() || "Consumidor PDV",
-      ...(doc ? { cpfCnpj: doc } : {})
+      name: doc ? (params.payerName?.trim() || "Cliente PDV") : "Consumidor Final (SMKON PDV)",
+      ...(doc ? { cpfCnpj: doc } : { externalReference: "smkon_consumidor_final" }),
+      notificationDisabled: true
     });
     if (custCreate.status >= 400 || !custCreate.data?.id) {
-      throw new Error(`Asaas cliente (${custCreate.status}): ${custCreate.data?.errors?.[0]?.description || "Informe CPF/CNPJ do cliente ou crie um cliente padrão no Asaas."}`);
+      throw new Error(`Asaas cliente (${custCreate.status}): ${custCreate.data?.errors?.[0]?.description || "Informe CPF/CNPJ do cliente para cobrança PIX no Asaas."}`);
     }
     customerId = custCreate.data.id;
   }
 
-  const dueDate = new Date().toISOString().slice(0, 10);
+  const dueDate = localDateIso();
   const payCreate = await httpJson(`${baseUrl}/payments`, "POST", { access_token: token }, {
     customer: customerId,
     billingType: "PIX",
     value: amount,
     dueDate,
-    description: params.description.slice(0, 120)
+    description: params.description.slice(0, 120),
+    externalReference: (params.externalReference || `SMKON-${Date.now()}`).slice(0, 64)
   });
   if (payCreate.status >= 400 || !payCreate.data?.id) {
     throw new Error(`Asaas cobrança (${payCreate.status}): ${payCreate.data?.errors?.[0]?.description || "Falha ao criar cobrança PIX."}`);
@@ -161,7 +181,7 @@ export async function checkDynamicPixStatus(params: {
     if (res.status >= 400) throw new Error(`Mercado Pago consulta (${res.status}): ${res.data?.message || "Erro ao consultar PIX."}`);
     const raw = String(res.data?.status || "pending");
     if (raw === "approved") return { status: "approved", rawStatus: raw };
-    if (raw === "cancelled" || raw === "rejected") return { status: "cancelled", rawStatus: raw };
+    if (raw === "cancelled" || raw === "rejected" || raw === "refunded" || raw === "charged_back") return { status: "cancelled", rawStatus: raw };
     return { status: "pending", rawStatus: raw };
   }
 
@@ -173,7 +193,7 @@ export async function checkDynamicPixStatus(params: {
   const raw = String(res.data?.status || "PENDING");
   if (raw === "RECEIVED" || raw === "CONFIRMED") return { status: "approved", rawStatus: raw };
   if (raw === "OVERDUE") return { status: "expired", rawStatus: raw };
-  if (raw === "DELETED" || raw === "REFUNDED") return { status: "cancelled", rawStatus: raw };
+  if (raw === "DELETED" || raw === "REFUNDED" || raw === "REFUND_REQUESTED") return { status: "cancelled", rawStatus: raw };
   return { status: "pending", rawStatus: raw };
 }
 
@@ -199,6 +219,7 @@ export async function createMercadoPagoPointOrder(params: {
     {
       type: "point",
       external_reference: params.externalReference.slice(0, 64),
+      expiration_time: "PT5M",
       total_amount: (Math.round(params.amount * 100) / 100).toFixed(2),
       config: {
         point: {
@@ -221,6 +242,15 @@ export async function createMercadoPagoPointOrder(params: {
   return { orderId: String(res.data.id), status: String(res.data.status || "created") };
 }
 
+export async function cancelMercadoPagoPointOrder(params: { accessToken: string; orderId: string }): Promise<void> {
+  await httpJson(
+    `https://api.mercadopago.com/v1/orders/${encodeURIComponent(params.orderId)}/cancel`,
+    "POST",
+    { Authorization: `Bearer ${params.accessToken.trim()}`, "X-Idempotency-Key": randomUUID() },
+    {}
+  ).catch(() => {});
+}
+
 export async function checkMercadoPagoPointOrder(params: {
   accessToken: string;
   orderId: string;
@@ -230,7 +260,8 @@ export async function checkMercadoPagoPointOrder(params: {
   });
   if (res.status >= 400) throw new Error(`Point consulta (${res.status}): ${res.data?.message || "Erro ao consultar maquininha."}`);
   const raw = String(res.data?.status || "created");
-  const nsu = res.data?.transactions?.payments?.[0]?.id ? String(res.data.transactions.payments[0].id) : null;
+  const paymentObj = res.data?.transactions?.payments?.[0];
+  const nsu = paymentObj?.payment_method?.authorization_code || paymentObj?.id ? String(paymentObj?.payment_method?.authorization_code || paymentObj?.id) : null;
   if (raw === "processed" || raw === "paid") return { status: "approved", rawStatus: raw, nsu };
   if (raw === "canceled" || raw === "failed" || raw === "expired" || raw === "refunded") return { status: "cancelled", rawStatus: raw, nsu };
   return { status: "pending", rawStatus: raw, nsu };

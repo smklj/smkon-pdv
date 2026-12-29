@@ -19,8 +19,14 @@ export type MultiPaymentEntry = {
  */
 export function toCents(value: number | string | null | undefined): number {
   if (typeof value === "string") {
-    const normalized = value.trim().replace(/\s+/g, "").replace(",", ".");
+    let normalized = value.trim().replace(/\s+/g, "").replace(/^R\$\s*/i, "");
     if (!normalized) return 0;
+    // Handle PT-BR thousands separators (e.g. "1.250,50" -> "1250.50")
+    if (normalized.includes(",") && normalized.includes(".")) {
+      normalized = normalized.replace(/\./g, "").replace(",", ".");
+    } else if (normalized.includes(",")) {
+      normalized = normalized.replace(",", ".");
+    }
     const parsed = Number(normalized);
     if (!Number.isFinite(parsed)) return 0;
     return Math.round(parsed * 100);
@@ -84,7 +90,7 @@ export function calcMultiPayments(cartTotalCents: number, entries: MultiPaymentE
     cartTotalCents === 0 ||
     (normalized.length > 0 &&
       normalized.every((e) => e.cents > 0) &&
-      Math.abs(allocatedCents - cartTotalCents) <= 1);
+      allocatedCents === cartTotalCents);
 
   return {
     entries: normalized.map((e) => ({ ...e, amount: fromCents(e.cents) })),

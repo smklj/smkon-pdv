@@ -1,20 +1,23 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage, Menu, screen } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, Menu, screen, shell, session } from "electron";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
+import https from "node:https";
+import { execFile } from "node:child_process";
 import Database from "better-sqlite3";
 import QRCode from "qrcode";
 import { openDatabase } from "./store";
 import { logger } from "./logger";
-import { computeDeviceFingerprint, evaluateLicense, type SignedLicenseToken } from "./licensing";
+import { computeDeviceFingerprint, evaluateLicense, verifyEd25519LicenseSignature, type SignedLicenseToken } from "./licensing";
 import { buildPixPayload } from "./pix";
-import { buildCashDrawerCommand, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
+import { buildCashDrawerCommand, buildEscPosDanfeBuffer, buildEscPosReceiptBuffer, sendRawBytesToWindowsPrinter } from "./escpos";
+import { readWeightFromSerialScale } from "./scaleSerial";
 import {
-  appendQrCodeToSignedNfce, buildUnsignedNfceXml, cancelNfceOnSefaz,
-  parsePfxCertificate, signXmlNode, transmitNfceToSefaz, type FiscalEmitConfig
+  appendQrCodeToSignedNfce, buildUnsignedNfceXml, cancelNfceOnSefaz, checkSefazStatus,
+  consultNfceProtocol, getNfceEndpoints, inutilizeNfceRange, parsePfxCertificate, signXmlNode, transmitNfceToSefaz, type FiscalEmitConfig
 } from "./nfce";
 import {
-  checkDynamicPixStatus, checkMercadoPagoPointOrder,
+  cancelMercadoPagoPointOrder, checkDynamicPixStatus, checkMercadoPagoPointOrder,
   createDynamicPixCharge, createMercadoPagoPointOrder
 } from "./payments";
 import { createCloudSyncManager } from "./cloudSync";
@@ -31,20 +34,52 @@ function encryptSecret(plain: string): string {
 
 function decryptSecret(stored: string | null | undefined): string {
   if (!stored) return "";
-  if (stored.startsWith("enc:") && safeStorage.isEncryptionAvailable()) {
-    return safeStorage.decryptString(Buffer.from(stored.slice(4), "base64"));
+  if (stored.startsWith("enc:")) {
+    if (!safeStorage.isEncryptionAvailable()) {
+      logger.warn("security", "safeStorage indisponível ao tentar descriptografar segredo.");
+      return "";
+    }
+    try {
+      return safeStorage.decryptString(Buffer.from(stored.slice(4), "base64"));
+    } catch (err) {
+      logger.warn("security", "Falha ao descriptografar segredo (chave DPAPI de outro computador/usuário).", err);
+      return "";
+    }
   }
   if (stored.startsWith("b64:")) {
-    return Buffer.from(stored.slice(4), "base64").toString("utf8");
+    try {
+      return Buffer.from(stored.slice(4), "base64").toString("utf8");
+    } catch {
+      return "";
+    }
   }
   return stored;
 }
 
+function assertSafeCertificatePath(certPath: string): string {
+  const clean = String(certPath || "").trim();
+  if (!clean) throw new Error("Informe o caminho do certificado digital A1 (.pfx / .p12).");
+  if (clean.startsWith("\\\\") || clean.startsWith("//")) {
+    throw new Error("Caminhos de rede UNC não são permitidos para o certificado digital.");
+  }
+  const ext = path.extname(clean).toLowerCase();
+  if (ext !== ".pfx" && ext !== ".p12") {
+    throw new Error("O certificado digital deve ser um arquivo .pfx ou .p12.");
+  }
+  if (!fs.existsSync(clean)) throw new Error("Arquivo de certificado A1 não encontrado.");
+  const stat = fs.statSync(clean);
+  if (stat.size > 2 * 1024 * 1024) throw new Error("Arquivo de certificado excede o limite de 2 MB.");
+  return clean;
+}
+
 let mainWindow: BrowserWindow | null = null;
 let customerDisplayWindow: BrowserWindow | null = null;
+let customerDisplayLoaded = false;
 let db: ReturnType<typeof openDatabase>;
 let cloudSync: ReturnType<typeof createCloudSyncManager>;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
+let contingencyTimer: ReturnType<typeof setInterval> | null = null;
+let contingencyRunning = false;
 let databasePath = "";
 type PrinterSettings = { printerName:string; paperWidth:58|80; directPrint:boolean; autoOpenDrawer:boolean; drawerPin:0|1; rawEscPosPrint:boolean };
 const defaultPrinterSettings:PrinterSettings = { printerName:"", paperWidth:80, directPrint:false, autoOpenDrawer:false, drawerPin:0, rawEscPosPrint:false };
@@ -90,10 +125,10 @@ const operatorPermissions:Record<string,Array<"admin"|"manager"|"operator">> = {
   "printer:settings:get":["admin","manager","operator"], "printer:settings:save":["admin"], "printer:list":["admin","manager"], "printer:open-drawer":["admin","manager","operator"],
   "store:settings:get":["admin","manager","operator"], "store:settings:save":["admin"], "pix:qr":["admin","manager","operator"],
   "fiscal:settings:get":["admin","manager","operator"], "fiscal:settings:save":["admin"], "fiscal:select-certificate":["admin"], "fiscal:test-certificate":["admin"],
-  "fiscal:documents:list":["admin","manager","operator"], "fiscal:emit":["admin","manager","operator"], "fiscal:retransmit":["admin","manager","operator"], "fiscal:cancel":["admin","manager"], "fiscal:print-danfe":["admin","manager","operator"],
+  "fiscal:documents:list":["admin","manager","operator"], "fiscal:emit":["admin","manager","operator"], "fiscal:retransmit":["admin","manager","operator"], "fiscal:cancel":["admin","manager"], "fiscal:print-danfe":["admin","manager","operator"], "fiscal:status":["admin","manager"], "fiscal:inutilize":["admin"], "fiscal:export-xmls":["admin","manager"],
   "payments:integrations:get":["admin","manager","operator"], "payments:integrations:save":["admin"],
   "payments:pix:create":["admin","manager","operator"], "payments:pix:status":["admin","manager","operator"],
-  "payments:point:create":["admin","manager","operator"], "payments:point:status":["admin","manager","operator"],
+  "payments:point:create":["admin","manager","operator"], "payments:point:status":["admin","manager","operator"], "payments:point:cancel":["admin","manager","operator"],
   "cash:current":["admin","manager","operator"], "cash:open":["admin","manager","operator"], "cash:close":["admin","manager","operator"], "cash:summary":["admin","manager","operator"], "cash:movements":["admin","manager","operator"], "cash:movement":["admin","manager","operator"], "cash:sessions":["admin","manager"],
   "audit:list":["admin","manager"],
   "cloud:status":["admin","manager","operator"], "cloud:configure":["admin"], "cloud:sign-in":["admin"], "cloud:sign-up":["admin"],
@@ -140,7 +175,9 @@ const operatorPermissions:Record<string,Array<"admin"|"manager"|"operator">> = {
   "universal:import:csv-file":["admin","manager"], "universal:import:nfe-xml-file":["admin","manager"],
   "customer-display:open":["admin","manager","operator"], "customer-display:update":["admin","manager","operator"], "customer-display:close":["admin","manager","operator"],
   "diagnostics:read":["admin"], "diagnostics:export":["admin"],
-  "license:status":["admin","manager","operator"], "license:save":["admin"]
+  "app:open-external":["admin","manager","operator"],
+  "scale:read-weight":["admin","manager","operator"],
+  "license:status":["admin","manager","operator"], "license:save":["admin"], "license:check-online":["admin","manager","operator"]
 };
 function assertMainFrame(event:Electron.IpcMainInvokeEvent) {
   if(event.senderFrame !== event.sender.mainFrame) throw new Error("Origem IPC não autorizada.");
@@ -179,6 +216,17 @@ function createWindow() {
   mainWindow.removeMenu();
   mainWindow.setMenuBarVisibility(false);
   mainWindow.maximize();
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\/(wa\.me|api\.whatsapp\.com)\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: "deny" };
+  });
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    const devUrl = process.env.VITE_DEV_SERVER_URL;
+    const isAllowed = (devUrl && url.startsWith(devUrl)) || url.startsWith("file://");
+    if (!isAllowed) event.preventDefault();
+  });
   const webContentsId=mainWindow.webContents.id;
   mainWindow.webContents.on("render-process-gone", (_e, details) => {
     logger.error("renderer", "Processo de renderização encerrado inesperadamente", details);
@@ -195,7 +243,7 @@ function createWindow() {
   else mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
 }
 
-function renderCustomerDisplayHtml(payload: {
+type CustomerDisplayPayload = {
   storeName: string;
   items: Array<{ name: string; quantity: number; lineTotal: number }>;
   subtotal: number;
@@ -203,27 +251,35 @@ function renderCustomerDisplayHtml(payload: {
   total: number;
   changeAmount?: number;
   statusMessage?: string;
-}) {
+};
+
+function getBrandMarkDataUri(): string {
+  const candidates = [
+    path.join(app.getAppPath(), "dist", "branding", "monogram-gold.webp"),
+    path.join(app.getAppPath(), "public", "branding", "monogram-gold.webp")
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return `data:image/webp;base64,${fs.readFileSync(candidate).toString("base64")}`;
+      }
+    } catch {
+      // tenta o próximo caminho; a marca textual permanece como fallback
+    }
+  }
+  return "";
+}
+
+function renderCustomerDisplayBody(payload: CustomerDisplayPayload) {
   const esc = (s: string) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c] || c));
   const brl = (n: number) => Number(n || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-  const rows = payload.items.length
-    ? payload.items.map((it) => `<div class="row"><span>${it.quantity}× ${esc(it.name)}</span><b>${brl(it.lineTotal)}</b></div>`).join("")
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const markUri = getBrandMarkDataUri();
+  const mark = markUri ? `<img class="brand-mark" src="${markUri}" alt="SMKON" />` : "";
+  const rows = items.length
+    ? items.map((it) => `<div class="row"><span>${Number(it.quantity) || 0}× ${esc(it.name)}</span><b>${brl(it.lineTotal)}</b></div>`).join("")
     : `<div class="idle">Aguardando atendimento · Bem-vindo(a)!</div>`;
-  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"/><title>Tela do Cliente</title><style>
-    *{box-sizing:border-box;font-family:Inter,Segoe UI,sans-serif}
-    body{margin:0;background:#0e1726;color:#f8fafc;display:flex;flex-direction:column;height:100vh;padding:28px 36px}
-    header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #243247;padding-bottom:16px}
-    header h1{margin:0;font-size:26px;letter-spacing:.6px;color:#b8964a}
-    header span{font-size:14px;color:#94a3b8}
-    .list{flex:1;overflow:auto;padding:20px 0;display:flex;flex-direction:column;gap:12px}
-    .row{display:flex;justify-content:space-between;align-items:center;font-size:22px;padding:12px 16px;background:#162235;border-radius:12px;font-variant-numeric:tabular-nums}
-    .idle{margin:auto;font-size:28px;color:#94a3b8;text-align:center}
-    footer{border-top:1px solid #243247;padding-top:18px;display:flex;justify-content:space-between;align-items:flex-end}
-    .meta{font-size:16px;color:#cbd5e1;display:flex;flex-direction:column;gap:4px}
-    .total{font-size:52px;font-weight:800;color:#b8964a;font-variant-numeric:tabular-nums;line-height:1}
-    .status{margin-top:8px;color:#4ade80;font-size:20px;font-weight:700}
-  </style></head><body>
-    <header><h1>${esc(payload.storeName || "SMKON PDV")}</h1><span>ATENDIMENTO AO CLIENTE</span></header>
+  return `<header><div class="brand">${mark}<h1>${esc(payload.storeName || "SMKON PDV")}</h1></div><span>ATENDIMENTO AO CLIENTE</span></header>
     <div class="list">${rows}</div>
     <footer>
       <div class="meta">
@@ -233,19 +289,31 @@ function renderCustomerDisplayHtml(payload: {
         ${payload.statusMessage ? `<span class="status">${esc(payload.statusMessage)}</span>` : ""}
       </div>
       <div class="total">${brl(payload.total)}</div>
-    </footer>
+    </footer>`;
+}
+
+function renderCustomerDisplayHtml(payload: CustomerDisplayPayload) {
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"/><title>Tela do Cliente</title><style>
+    *{box-sizing:border-box;font-family:Inter,Segoe UI,sans-serif}
+    body{margin:0;background:#0b0c0e;color:#f5f6f7;display:flex;flex-direction:column;height:100vh;padding:28px 36px}
+    header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #c8a45d;padding-bottom:16px;gap:18px}
+    .brand{display:flex;align-items:center;gap:12px;min-width:0}
+    .brand-mark{width:38px;height:38px;object-fit:contain;flex-shrink:0}
+    header h1{margin:0;font-size:26px;letter-spacing:.6px;color:#c8a45d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    header span{font-size:14px;color:#9aa0a8;white-space:nowrap}
+    .list{flex:1;overflow:auto;padding:20px 0;display:flex;flex-direction:column;gap:12px}
+    .row{display:flex;justify-content:space-between;align-items:center;font-size:22px;padding:12px 16px;background:#181a1e;border:1px solid #2a2d33;border-radius:12px;font-variant-numeric:tabular-nums;gap:16px}
+    .idle{margin:auto;font-size:28px;color:#9aa0a8;text-align:center}
+    footer{border-top:1px solid #c8a45d;padding-top:18px;display:flex;justify-content:space-between;align-items:flex-end;gap:18px}
+    .meta{font-size:16px;color:#d3d7dd;display:flex;flex-direction:column;gap:4px}
+    .total{font-size:52px;font-weight:800;color:#c8a45d;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap}
+    .status{margin-top:8px;color:#6bd88c;font-size:20px;font-weight:700}
+  </style></head><body>
+    ${renderCustomerDisplayBody(payload)}
   </body></html>`;
 }
 
-function openOrUpdateCustomerDisplay(payload?: {
-  storeName: string;
-  items: Array<{ name: string; quantity: number; lineTotal: number }>;
-  subtotal: number;
-  discount: number;
-  total: number;
-  changeAmount?: number;
-  statusMessage?: string;
-}, forceOpen = false) {
+function openOrUpdateCustomerDisplay(payload?: CustomerDisplayPayload, forceOpen = false) {
   if (!customerDisplayWindow || customerDisplayWindow.isDestroyed()) {
     if (!forceOpen) return { open: false };
     const displays = screen.getAllDisplays();
@@ -257,13 +325,22 @@ function openOrUpdateCustomerDisplay(payload?: {
       height: Math.min(680, external.workAreaSize.height),
       title: "SMKON PDV · Tela do Cliente",
       autoHideMenuBar: true,
-      backgroundColor: "#0e1726",
+      backgroundColor: "#0b0c0e",
       webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
     });
+    customerDisplayLoaded = false;
     customerDisplayWindow.removeMenu();
-    customerDisplayWindow.on("closed", () => { customerDisplayWindow = null; });
+    customerDisplayWindow.on("closed", () => { customerDisplayWindow = null; customerDisplayLoaded = false; });
   }
-  const html = renderCustomerDisplayHtml(payload || { storeName: "SMKON PDV", items: [], subtotal: 0, discount: 0, total: 0 });
+  const safePayload = payload || { storeName: "SMKON PDV", items: [], subtotal: 0, discount: 0, total: 0 };
+  // Após a primeira carga, atualiza apenas o conteúdo do body para evitar piscar/recarregar a tela do cliente.
+  if (customerDisplayLoaded && !customerDisplayWindow.webContents.isLoading()) {
+    const script = `document.body.innerHTML = ${JSON.stringify(renderCustomerDisplayBody(safePayload))};`;
+    customerDisplayWindow.webContents.executeJavaScript(script).catch(() => {});
+    return { open: true };
+  }
+  customerDisplayWindow.webContents.once("did-finish-load", () => { customerDisplayLoaded = true; });
+  const html = renderCustomerDisplayHtml(safePayload);
   customerDisplayWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
   return { open: true };
 }
@@ -280,13 +357,49 @@ function getDeviceFingerprint() {
 process.on("uncaughtException", (err) => { logger.error("main", "Uncaught exception", err); });
 process.on("unhandledRejection", (reason) => { logger.error("main", "Unhandled rejection", reason); });
 
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   logger.init(app.getPath("userData"));
   logger.info("main", "Inicializando SMKON PDV", { version: app.getVersion(), platform: process.platform, arch: process.arch });
   Menu.setApplicationMenu(null);
+  session.defaultSession.setPermissionRequestHandler((_wc, _perm, callback) => callback(false));
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          "Content-Security-Policy": [
+            "default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https:;"
+          ]
+        }
+      });
+    });
+  }
   app.on("browser-window-created", (_event, window) => { window.removeMenu(); });
   databasePath = path.join(app.getPath("userData"), "smkon-pdv.sqlite");
-  db = openDatabase(databasePath);
+  try {
+    db = openDatabase(databasePath);
+  } catch (err) {
+    logger.error("main", "Falha fatal ao inicializar banco de dados local", err);
+    dialog.showErrorBox(
+      "SMKON PDV — Erro ao iniciar",
+      `Não foi possível inicializar o banco de dados local.\n\nDetalhe: ${err instanceof Error ? err.message : String(err)}`
+    );
+    app.quit();
+    return;
+  }
   try {
     const check = db.pragma("integrity_check") as Array<{ integrity_check: string }>;
     logger.info("db", "Verificação de integridade SQLite", check);
@@ -303,7 +416,69 @@ app.whenReady().then(() => {
   registerHandlers();
   createWindow();
   syncTimer = setInterval(() => { cloudSync.syncNow().catch(() => {}); }, 45_000);
-  app.on("before-quit", () => { if (syncTimer) clearInterval(syncTimer); });
+  contingencyTimer = setInterval(() => {
+    if (contingencyRunning) return;
+    contingencyRunning = true;
+    (async () => {
+      try {
+        const rawSettings = db.getFiscalSettingsRaw();
+        if (!rawSettings || !rawSettings.enabled || !rawSettings.cert_path) return;
+        const docs = db.listContingencyFiscalDocuments();
+        if (!docs.length) return;
+        const certPath = assertSafeCertificatePath(rawSettings.cert_path);
+        const certPass = decryptSecret(rawSettings.cert_password_enc);
+        if (!certPass) return;
+        const { certPem, keyPem } = parsePfxCertificate(certPath, certPass);
+        for (const doc of docs) {
+          if (!doc.xml_content) continue;
+          try {
+            const sefaz = await transmitNfceToSefaz({
+              finalNfeXml: doc.xml_content,
+              uf: rawSettings.uf || "SP",
+              environment: doc.environment === 1 ? 1 : 2,
+              certPem,
+              keyPem
+            });
+            if (sefaz.cStat === "100" || sefaz.cStat === "150") {
+              db.saveFiscalDocument({
+                id: doc.id,
+                sale_id: doc.sale_id,
+                sale_number: doc.sale_number,
+                chave: doc.chave,
+                serie: doc.serie,
+                number: doc.number,
+                environment: doc.environment,
+                tp_emis: doc.tp_emis,
+                status: "authorized",
+                c_stat: sefaz.cStat,
+                x_motivo: sefaz.xMotivo,
+                protocol: sefaz.nProt,
+                qr_code_url: doc.qr_code_url,
+                xml_content: sefaz.nfeProcXml || doc.xml_content
+              });
+              logger.info("fiscal", "Contingência retransmitida automaticamente", { chave: doc.chave, nProt: sefaz.nProt });
+            }
+          } catch (err) {
+            logger.warn("fiscal", "Falha ao retransmitir contingência em segundo plano", { chave: doc.chave, err: err instanceof Error ? err.message : String(err) });
+          }
+        }
+      } catch (err) {
+        logger.warn("fiscal", "Erro no worker de retransmissão de contingência", err);
+      } finally {
+        contingencyRunning = false;
+      }
+    })();
+  }, 5 * 60_000);
+  app.on("before-quit", () => {
+    if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+    if (contingencyTimer) { clearInterval(contingencyTimer); contingencyTimer = null; }
+    try {
+      db?.pragma("wal_checkpoint(TRUNCATE)");
+      db?.close();
+    } catch (err) {
+      logger.warn("db", "Erro ao encerrar SQLite no before-quit", err);
+    }
+  });
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
@@ -377,7 +552,28 @@ function registerHandlers() {
   protectedHandle("stock:adjust", (event, productId: string, movementType: string, quantity: number, reason: string) => db.adjustStock(productId,movementType,quantity,reason,sessions.get(event.sender.id)!));
   protectedHandle("sales:list", () => db.listSales());
   protectedHandle("sales:payment-totals", () => db.paymentTotals());
-  protectedHandle("sales:create", (event, sale) => db.createSale(sale, sessions.get(event.sender.id)!));
+  protectedHandle("sales:create", (event, sale) => {
+    const fp = getDeviceFingerprint();
+    const pubKey = process.env.SMKON_LICENSE_PUBLIC_KEY_PEM || "";
+    let token: SignedLicenseToken | null = null;
+    try {
+      token = JSON.parse(fs.readFileSync(getLicensePath(), "utf8")) as SignedLicenseToken;
+    } catch {
+      token = null;
+    }
+    if (token) {
+      if (pubKey && !verifyEd25519LicenseSignature(token, pubKey)) {
+        throw new Error("Licença com assinatura Ed25519 inválida. Reative o terminal em Controle Universal.");
+      }
+      const evaluation = evaluateLicense(token, fp);
+      if (!evaluation.canOperatePos) {
+        throw new Error(evaluation.message || "Licença expirada. Renove sua assinatura para continuar vendendo.");
+      }
+    } else if (process.env.SMKON_ENFORCE_LICENSE === "1") {
+      throw new Error("Terminal não licenciado. Ative sua licença SMKON em Controle Universal.");
+    }
+    return db.createSale(sale, sessions.get(event.sender.id)!);
+  });
   protectedHandle("sales:cancel", (event, saleId: string, reason: string, supervisorPin?: string) => db.cancelSale(saleId, reason, sessions.get(event.sender.id)!, supervisorPin));
   protectedHandle("sales:items", (_event, saleId: string) => db.listSaleItems(saleId));
   protectedHandle("sales:details", (_event, saleId: string) => db.getSaleDetails(saleId));
@@ -492,6 +688,7 @@ function registerHandlers() {
   });
 
   protectedHandle("fiscal:settings:save", (event, input: any) => {
+    if (!input || typeof input !== "object") throw new Error("Dados fiscais inválidos.");
     let certSubject: string | null | undefined = undefined;
     let certValidTo: string | null | undefined = undefined;
     const current = db.getFiscalSettingsRaw();
@@ -499,8 +696,9 @@ function registerHandlers() {
     const certPass = typeof input.cert_password === "string" && input.cert_password.length > 0
       ? input.cert_password
       : decryptSecret(current.cert_pass_enc);
-    if (certPath && fs.existsSync(certPath) && (typeof input.cert_password === "string" && input.cert_password.length > 0 || input.cert_path !== current.cert_path)) {
-      const parsed = parsePfxCertificate(certPath, certPass);
+    if (certPath && (typeof input.cert_password === "string" && input.cert_password.length > 0 || input.cert_path !== current.cert_path)) {
+      const safePath = assertSafeCertificatePath(certPath);
+      const parsed = parsePfxCertificate(safePath, certPass);
       certSubject = parsed.subjectCN;
       certValidTo = parsed.validTo;
     }
@@ -549,7 +747,7 @@ function registerHandlers() {
 
   protectedHandle("fiscal:test-certificate", (_event, certPath?: string, password?: string) => {
     const raw = db.getFiscalSettingsRaw();
-    const targetPath = (certPath || raw.cert_path || "").trim();
+    const targetPath = assertSafeCertificatePath((certPath || raw.cert_path || "").trim());
     const targetPass = password && password.length > 0 ? password : decryptSecret(raw.cert_pass_enc);
     const parsed = parsePfxCertificate(targetPath, targetPass);
     return { subjectCN: parsed.subjectCN, validFrom: parsed.validFrom, validTo: parsed.validTo, cnpj: parsed.cnpj };
@@ -600,9 +798,10 @@ function registerHandlers() {
         customerName: customer?.name || sale.customer_name || null,
         items: payloadItems,
         saleDiscount: Number(sale.discount_amount || 0),
-        payments: payments.map((p) => ({ method: p.method, amount: Number(p.amount) })),
+        payments: payments.map((p: any) => ({ method: p.method, amount: Number(p.amount), cardBrand: p.card_brand, nsu: p.nsu, provider: p.provider })),
         changeAmount: Number(sale.change_amount || 0),
-        total: Number(sale.total)
+        total: Number(sale.total),
+        appVersion: app.getVersion()
       });
       const signed = signXmlNode(built.xml, "//*[local-name(.)='infNFe']", `#NFe${built.chave}`, certPem, keyPem);
       const withQr = appendQrCodeToSignedNfce({
@@ -614,7 +813,7 @@ function registerHandlers() {
         cscId: config.csc_id,
         cscToken: config.csc_token,
         issueDate,
-        vNF: Number(sale.total),
+        vNF: built.vNF,
         digestValueBase64: signed.digestValueBase64
       });
       return { chave: built.chave, finalXml: withQr.finalXml, qrCodeUrl: withQr.qrCodeUrl };
@@ -629,7 +828,7 @@ function registerHandlers() {
         certPem,
         keyPem
       });
-      const status = sefaz.cStat === "100" ? "authorized" : "rejected";
+      const status = (sefaz.cStat === "100" || sefaz.cStat === "150") ? "authorized" : "rejected";
       const saved = db.saveFiscalDocument({
         sale_id: sale.id,
         sale_number: sale.number,
@@ -647,8 +846,23 @@ function registerHandlers() {
       });
       db.recordAudit("fiscal_document", saved.id, `fiscal.${status}`, { saleNumber: sale.number, chave: onlineDoc.chave, cStat: sefaz.cStat, xMotivo: sefaz.xMotivo, operator: sessions.get(event.sender.id)?.name });
       return saved;
-    } catch (networkError) {
-      if (rawSettings.allow_contingency === 1) {
+    } catch (networkError: any) {
+      // On timeout, query protocol first to prevent duplicate tpEmis=9 if SEFAZ already authorized tpEmis=1
+      if (networkError?.isNetworkTimeout) {
+        try {
+          const check = await consultNfceProtocol({ chave: onlineDoc.chave, uf: config.uf, environment: config.environment, certPem, keyPem });
+          if ((check.cStat === "100" || check.cStat === "150") && check.protXml) {
+            const nfeProcXml = `<nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe">${onlineDoc.finalXml}${check.protXml}</nfeProc>`;
+            const saved = db.saveFiscalDocument({
+              sale_id: sale.id, sale_number: sale.number, chave: onlineDoc.chave, serie, number: nNF,
+              environment: config.environment, tp_emis: 1, status: "authorized", c_stat: check.cStat,
+              x_motivo: check.xMotivo, protocol: check.nProt, qr_code_url: onlineDoc.qrCodeUrl, xml_content: nfeProcXml
+            });
+            return saved;
+          }
+        } catch { /* proceed to contingency if still offline */ }
+      }
+      if (rawSettings.allow_contingency === 1 && !networkError?.httpStatus) {
         const reason = networkError instanceof Error ? networkError.message : "Falha de comunicação com a SEFAZ";
         const contDoc = buildAndSign(9, reason);
         const saved = db.saveFiscalDocument({
@@ -673,6 +887,32 @@ function registerHandlers() {
     }
   });
 
+  protectedHandle("fiscal:status", async () => {
+    const rawSettings = db.getFiscalSettingsRaw();
+    const { config, certPath, certPass } = validateFiscalConfig(rawSettings);
+    const { certPem, keyPem } = parsePfxCertificate(certPath, certPass);
+    return checkSefazStatus({ uf: config.uf, environment: config.environment, certPem, keyPem });
+  });
+
+  protectedHandle("fiscal:inutilize", async (event, input: { serie: number; startNumber: number; endNumber: number; reason: string }) => {
+    const rawSettings = db.getFiscalSettingsRaw();
+    const { config, certPath, certPass } = validateFiscalConfig(rawSettings);
+    const { certPem, keyPem } = parsePfxCertificate(certPath, certPass);
+    const res = await inutilizeNfceRange({
+      uf: config.uf,
+      environment: config.environment,
+      cnpj: config.cnpj,
+      serie: Number(input.serie || config.serie),
+      startNumber: Number(input.startNumber),
+      endNumber: Number(input.endNumber),
+      reason: input.reason,
+      certPem,
+      keyPem
+    });
+    db.recordAudit("fiscal_inutilizacao", `${input.serie}-${input.startNumber}-${input.endNumber}`, "fiscal.inutilize", { ...res, operator: sessions.get(event.sender.id)?.name });
+    return res;
+  });
+
   protectedHandle("fiscal:retransmit", async (event, docId: string) => {
     const doc = db.getFiscalDocumentById(docId);
     if (!doc) throw new Error("Documento fiscal não encontrado.");
@@ -687,7 +927,7 @@ function registerHandlers() {
       certPem,
       keyPem
     });
-    const status = sefaz.cStat === "100" ? "authorized" : "rejected";
+    const status = (sefaz.cStat === "100" || sefaz.cStat === "150") ? "authorized" : "rejected";
     const updated = db.saveFiscalDocument({
       id: doc.id,
       sale_id: doc.sale_id,
@@ -714,6 +954,10 @@ function registerHandlers() {
     const doc = db.getFiscalDocumentById(docId);
     if (!doc) throw new Error("Documento fiscal não encontrado.");
     if (doc.status !== "authorized" || !doc.protocol) throw new Error("Apenas NFC-e autorizada com protocolo pode ser cancelada na SEFAZ.");
+    const createdMs = Date.parse(String(doc.created_at || "").replace(" ", "T") + "Z");
+    if (Number.isFinite(createdMs) && Date.now() - createdMs > 30 * 60_000) {
+      throw new Error("Prazo legal de 30 minutos para cancelamento de NFC-e excedido na SEFAZ. Emita uma NF-e de devolução ou ajuste contábil.");
+    }
     const rawSettings = db.getFiscalSettingsRaw();
     const { config, certPath, certPass } = validateFiscalConfig(rawSettings);
     const { certPem, keyPem } = parsePfxCertificate(certPath, certPass);
@@ -730,7 +974,42 @@ function registerHandlers() {
     if (!["135", "136", "155"].includes(res.cStat)) {
       throw new Error(`SEFAZ recusou o cancelamento (${res.cStat}): ${res.xMotivo}`);
     }
+    db.recordAudit("fiscal_cancel_xml", doc.id, "fiscal.cancel_event_xml", { cStat: res.cStat, nProt: res.nProt, xmlLength: res.responseXml?.length || 0 });
     return db.markFiscalDocumentCancelled(doc.id, res.nProt, cleanReason, sessions.get(event.sender.id)!);
+  });
+
+  protectedHandle("fiscal:export-xmls", async (_event, monthYm?: string) => {
+    const targetMonth = monthYm && /^\d{4}-\d{2}$/.test(monthYm)
+      ? monthYm
+      : (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; })();
+    const docs = db.listFiscalDocumentsForExport(targetMonth);
+    if (!docs.length) throw new Error(`Nenhum XML fiscal encontrado para o mês ${targetMonth}.`);
+    const save = await dialog.showSaveDialog(mainWindow!, {
+      title: `Exportar XMLs NFC-e (${targetMonth})`,
+      defaultPath: `SMKON-NFCe-XMLs-${targetMonth}.zip`,
+      filters: [{ name: "Arquivo ZIP", extensions: ["zip"] }]
+    });
+    if (save.canceled || !save.filePath) return { canceled: true, count: 0 };
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "smkon-xml-"));
+    try {
+      for (const d of docs) {
+        const safeChave = String(d.chave || d.id).replace(/[^0-9A-Za-z_-]/g, "");
+        const suffix = d.status === "cancelled" ? "-cancelada" : d.status === "contingency" ? "-contingencia" : "";
+        fs.writeFileSync(path.join(tmpDir, `NFCe-${safeChave}${suffix}.xml`), d.xml_content, "utf8");
+      }
+      await new Promise<void>((resolve, reject) => {
+        execFile("powershell.exe", [
+          "-NoProfile", "-NonInteractive", "-Command",
+          `Compress-Archive -Path '${tmpDir.replace(/'/g, "''")}\\*.xml' -DestinationPath '${save.filePath!.replace(/'/g, "''")}' -Force`
+        ], { windowsHide: true, timeout: 30_000 }, (err) => {
+          if (err) reject(new Error(`Falha ao compactar XMLs: ${err.message}`));
+          else resolve();
+        });
+      });
+      return { canceled: false, filePath: save.filePath, count: docs.length, month: targetMonth };
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
   });
 
   protectedHandle("fiscal:print-danfe", async (_event, docId: string) => {
@@ -739,6 +1018,44 @@ function registerHandlers() {
     const { sale, items, payments, customer } = db.getSaleForFiscal(doc.sale_id);
     const fiscal = db.getFiscalSettingsRaw();
     const settings = readPrinterSettings();
+    if (settings.rawEscPosPrint && settings.printerName) {
+      try {
+        const endpoints = getNfceEndpoints(fiscal.uf || "SP", doc.environment === 1 ? 1 : 2);
+        const rawBuf = buildEscPosDanfeBuffer({
+          paperWidth: settings.paperWidth,
+          tradeName: fiscal.trade_name || fiscal.legal_name || "EMITENTE",
+          cnpj: fiscal.cnpj || "",
+          ie: fiscal.ie || "",
+          address: [fiscal.street, fiscal.street_number, fiscal.neighborhood, fiscal.city_name, fiscal.uf].filter(Boolean).join(", "),
+          environment: doc.environment === 1 ? 1 : 2,
+          isContingency: doc.status === "contingency",
+          items: items.map((it: any) => ({
+            sku: String(it.sku || it.product_id?.slice(0, 6) || "001"),
+            name: String(it.product_name || ""),
+            quantity: Number(it.quantity),
+            unit: String(it.unit || "UN"),
+            unitPrice: Number(it.original_unit_price || it.unit_price),
+            lineTotal: Number(it.line_total)
+          })),
+          discountAmount: Number(sale.discount_amount || 0),
+          total: Number(sale.total),
+          payments: payments.map((p: any) => ({ method: p.method, amount: Number(p.amount) })),
+          changeAmount: sale.change_amount != null ? Number(sale.change_amount) : undefined,
+          nfceNumber: Number(doc.number),
+          serie: Number(doc.serie),
+          issueDateText: new Date(String(doc.created_at).replace(" ", "T") + "Z").toLocaleString("pt-BR"),
+          protocol: doc.protocol || null,
+          chave: String(doc.chave),
+          urlChave: endpoints.urlChave,
+          qrCodeUrl: doc.qr_code_url || "",
+          customerDocument: customer?.document || null
+        });
+        await sendRawBytesToWindowsPrinter(settings.printerName, rawBuf);
+        return { success: true, rawEscPos: true };
+      } catch (err) {
+        logger.warn("printer", "Falha no DANFE ESC/POS RAW; usando fallback HTML automático.", err);
+      }
+    }
     const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]!));
     const currency = (value: number) => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
     const chaveFmt = String(doc.chave).replace(/(.{4})/g, "$1 ").trim();
@@ -871,8 +1188,9 @@ function registerHandlers() {
     if (integ.tef_provider !== "mercadopago_point") {
       throw new Error("Integração com maquininha Point não está ativada nas Configurações.");
     }
+    const token = decryptSecret(integ.tef_token_enc) || decryptSecret(integ.pix_token_enc);
     return createMercadoPagoPointOrder({
-      accessToken: decryptSecret(integ.tef_token_enc),
+      accessToken: token,
       deviceId: integ.tef_device_id || "",
       amount,
       method,
@@ -886,49 +1204,66 @@ function registerHandlers() {
     if (integ.tef_provider !== "mercadopago_point") {
       throw new Error("Integração com maquininha Point não está ativada.");
     }
+    const token = decryptSecret(integ.tef_token_enc) || decryptSecret(integ.pix_token_enc);
     return checkMercadoPagoPointOrder({
-      accessToken: decryptSecret(integ.tef_token_enc),
+      accessToken: token,
       orderId
     });
   });
-  protectedHandle("sales:print-receipt", async (_event, saleId: string) => {
+
+  protectedHandle("payments:point:cancel", async (_event, orderId: string) => {
+    const integ = db.getPaymentIntegrationsRaw();
+    const token = decryptSecret(integ.tef_token_enc) || decryptSecret(integ.pix_token_enc);
+    if (token && orderId) {
+      await cancelMercadoPagoPointOrder({ accessToken: token, orderId });
+    }
+    return { success: true };
+  });
+  protectedHandle("sales:print-receipt", async (_event, saleId: string, paperWidthOverride?: number) => {
     const details = db.getSaleDetails(saleId) as { sale: any; items: any[]; payments: any[] };
     const { sale, items, payments } = details;
     if (sale.status !== "completed") throw new Error("Não é possível imprimir comprovante de venda cancelada.");
-    const settings=readPrinterSettings();
+    const baseSettings = readPrinterSettings();
+    const settings: PrinterSettings = paperWidthOverride === 58 || paperWidthOverride === 80
+      ? { ...baseSettings, paperWidth: paperWidthOverride }
+      : baseSettings;
     const store = (db.getStoreSettings() as any) || {};
     const hasCashPayment = sale.cash_received !== null && sale.cash_received !== undefined
       || payments.some((p: any) => p.method === "Dinheiro");
 
     if (settings.rawEscPosPrint && settings.printerName) {
-      const storeLines = [store.legal_name, store.document ? `CPF/CNPJ: ${store.document}` : "", store.address, store.phone ? `Tel: ${store.phone}` : ""].filter(Boolean) as string[];
-      const rawBuf = buildEscPosReceiptBuffer({
-        paperWidth: settings.paperWidth,
-        storeName: store.store_name || "SMKON",
-        storeLines,
-        saleNumber: sale.number,
-        saleDate: new Date(String(sale.created_at).replace(" ","T")+"Z").toLocaleString("pt-BR"),
-        operatorName: sale.operator_name || "Não informado",
-        customerName: sale.customer_name || null,
-        items: items.map((it: any) => ({
-          name: it.product_name,
-          quantity: Number(it.quantity),
-          unitPrice: Number(it.original_unit_price || it.unit_price),
-          lineTotal: Number(it.line_total),
-          discountAmount: Number(it.discount_amount || 0)
-        })),
-        subtotal: Number(sale.subtotal ?? (sale.total + Number(sale.discount_amount || 0))),
-        discountAmount: Number(sale.discount_amount || 0),
-        total: Number(sale.total),
-        payments: payments.length ? payments.map((p: any) => ({ method: p.method, amount: Number(p.amount) })) : [{ method: sale.payment_method, amount: Number(sale.total) }],
-        cashReceived: sale.cash_received,
-        changeAmount: sale.change_amount,
-        footer: store.receipt_footer || "Obrigado pela preferência!",
-        openDrawer: settings.autoOpenDrawer && hasCashPayment,
-        drawerPin: settings.drawerPin
-      });
-      await sendRawBytesToWindowsPrinter(settings.printerName, rawBuf);
-      return { success: true, usedSystemDialog: false, fallback: false, rawEscPos: true };
+      try {
+        const storeLines = [store.legal_name, store.document ? `CPF/CNPJ: ${store.document}` : "", store.address, store.phone ? `Tel: ${store.phone}` : ""].filter(Boolean) as string[];
+        const rawBuf = buildEscPosReceiptBuffer({
+          paperWidth: settings.paperWidth,
+          storeName: store.store_name || "SMKON",
+          storeLines,
+          saleNumber: sale.number,
+          saleDate: new Date(String(sale.created_at).replace(" ","T")+"Z").toLocaleString("pt-BR"),
+          operatorName: sale.operator_name || "Não informado",
+          customerName: sale.customer_name || null,
+          items: items.map((it: any) => ({
+            name: it.product_name,
+            quantity: Number(it.quantity),
+            unitPrice: Number(it.original_unit_price || it.unit_price),
+            lineTotal: Number(it.line_total),
+            discountAmount: Number(it.discount_amount || 0)
+          })),
+          subtotal: Number(sale.subtotal ?? (sale.total + Number(sale.discount_amount || 0))),
+          discountAmount: Number(sale.discount_amount || 0),
+          total: Number(sale.total),
+          payments: payments.length ? payments.map((p: any) => ({ method: p.method, amount: Number(p.amount) })) : [{ method: sale.payment_method, amount: Number(sale.total) }],
+          cashReceived: sale.cash_received,
+          changeAmount: sale.change_amount,
+          footer: store.receipt_footer || "Obrigado pela preferência!",
+          openDrawer: settings.autoOpenDrawer && hasCashPayment,
+          drawerPin: settings.drawerPin
+        });
+        await sendRawBytesToWindowsPrinter(settings.printerName, rawBuf);
+        return { success: true, usedSystemDialog: false, fallback: false, rawEscPos: true };
+      } catch (err) {
+        logger.warn("printer", "Falha no ESC/POS RAW; alternando automaticamente para impressão HTML.", err);
+      }
     }
 
     const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]!));
@@ -994,7 +1329,7 @@ function registerHandlers() {
   protectedHandle("cash:sessions", () => db.listCashSessions());
   protectedHandle("cash:open", (event, openingAmount: number) => db.openCash(openingAmount, sessions.get(event.sender.id)!));
   protectedHandle("cash:close", (event, closingAmount: number) => db.closeCash(closingAmount, sessions.get(event.sender.id)!));
-  protectedHandle("cash:summary", () => db.cashSummary());
+  protectedHandle("cash:summary", (event) => db.cashSummary(sessions.get(event.sender.id)));
   protectedHandle("cash:movements", () => db.listCashMovements());
   protectedHandle("cash:movement", (event, type:string, amount:number, reason:string) => db.cashMovement(type,amount,reason,sessions.get(event.sender.id)!));
   protectedHandle("cloud:status", () => cloudSync.getStatus());
@@ -1019,6 +1354,7 @@ function registerHandlers() {
     if (result.canceled || !result.filePaths[0]) return { canceled: true };
     const source = result.filePaths[0];
     if (path.resolve(source) === path.resolve(databasePath)) throw new Error("Selecione um arquivo de backup diferente do banco em uso.");
+    const stagedRestore = `${databasePath}.staged-restore-${Date.now()}.sqlite`;
     let candidate: Database.Database | null = null;
     try {
       candidate = new Database(source, { readonly: true, fileMustExist: true });
@@ -1027,18 +1363,29 @@ function registerHandlers() {
       const hasProducts = candidate.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='products'").get();
       const hasSales = candidate.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sales'").get();
       if (!hasProducts || !hasSales) throw new Error("O arquivo não parece ser um backup válido do SMKON PDV.");
+      // Use SQLite Online Backup API on candidate so any -wal sidecar of source is cleanly consolidated
+      await candidate.backup(stagedRestore);
     } finally {
       candidate?.close();
     }
+    if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
     const safetyCopy = `${databasePath}.pre-restore-${Date.now()}.sqlite`;
     db.pragma("wal_checkpoint(FULL)");
     await db.backup(safetyCopy);
     db.close();
-    for (const suffix of ["-wal","-shm"]) {
-      const sidecar = `${databasePath}${suffix}`;
-      if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
+    try {
+      for (const suffix of ["-wal","-shm"]) {
+        const sidecar = `${databasePath}${suffix}`;
+        if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
+      }
+      fs.renameSync(stagedRestore, databasePath);
+    } catch (err) {
+      // Rollback to safety copy if swap fails
+      try { fs.copyFileSync(safetyCopy, databasePath); } catch {}
+      try { if (fs.existsSync(stagedRestore)) fs.rmSync(stagedRestore, { force: true }); } catch {}
+      db = openDatabase(databasePath);
+      throw err;
     }
-    fs.copyFileSync(source, databasePath);
     app.relaunch();
     app.exit(0);
     return { canceled: false, safetyCopy };
@@ -1046,10 +1393,13 @@ function registerHandlers() {
   protectedHandle("database:backup", async () => {
     const result = await dialog.showSaveDialog(mainWindow!, {
       title: "Salvar backup do SMKON PDV",
-      defaultPath: `SMKON-backup-${new Date().toISOString().slice(0,10)}.sqlite`,
+      defaultPath: `SMKON-backup-${(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })()}.sqlite`,
       filters: [{ name: "Banco SQLite", extensions: ["sqlite"] }]
     });
     if (result.canceled || !result.filePath) return { canceled: true };
+    if (path.resolve(result.filePath) === path.resolve(databasePath)) {
+      throw new Error("Escolha um arquivo diferente do banco de dados ativo.");
+    }
     await db.backup(result.filePath);
     return { canceled: false, filePath: result.filePath };
   });
@@ -1060,7 +1410,11 @@ function registerHandlers() {
   protectedHandle("labels:templates:duplicate", (event, id: string) => db.labels.duplicateTemplate(id, sessions.get(event.sender.id)));
   protectedHandle("labels:templates:delete", (_event, id: string) => db.labels.deleteTemplate(id));
   protectedHandle("labels:templates:versions", (_event, templateId: string) => db.labels.getTemplateVersions(templateId));
-  protectedHandle("labels:templates:import", (event, rawJson: string) => db.labels.importTemplatePayload(rawJson, sessions.get(event.sender.id)));
+  protectedHandle("labels:templates:import", (event, rawJson: string) => {
+    if (typeof rawJson !== "string" || !rawJson.trim()) throw new Error("Conteúdo do modelo inválido.");
+    if (rawJson.length > 5 * 1024 * 1024) throw new Error("Modelo excede o limite de 5 MB.");
+    return db.labels.importTemplatePayload(rawJson, sessions.get(event.sender.id));
+  });
 
   protectedHandle("labels:papers:list", () => db.labels.listPaperProfiles());
   protectedHandle("labels:papers:save", (_event, input) => db.labels.savePaperProfile(input));
@@ -1089,10 +1443,27 @@ function registerHandlers() {
   );
 
   protectedHandle("labels:print-html", async (_event, payload: { jobId?: string; html: string; pageWidthMm: number; pageHeightMm: number; printerName?: string; silent?: boolean; copies?: number }) => {
+    if (!payload || typeof payload.html !== "string" || !payload.html.trim()) throw new Error("HTML de etiqueta inválido.");
+    if (payload.html.length > 10 * 1024 * 1024) throw new Error("Conteúdo de impressão excede o limite de 10 MB.");
+    const widthMm = Number(payload.pageWidthMm);
+    const heightMm = Number(payload.pageHeightMm);
+    if (!Number.isFinite(widthMm) || widthMm < 10 || widthMm > 300 || !Number.isFinite(heightMm) || heightMm < 10 || heightMm > 300) {
+      throw new Error("Dimensões de página da etiqueta inválidas (10 a 300 mm).");
+    }
+    const copies = payload.copies === undefined ? 1 : Math.round(Number(payload.copies));
+    if (!Number.isFinite(copies) || copies < 1 || copies > 500) throw new Error("Quantidade de cópias inválida (1 a 500).");
+    const safePayload = {
+      html: payload.html,
+      pageWidthMm: widthMm,
+      pageHeightMm: heightMm,
+      printerName: typeof payload.printerName === "string" ? payload.printerName.replace(/[\u0000-\u001F\u007F]/g, "").slice(0, 220) : "",
+      silent: Boolean(payload.silent && payload.printerName),
+      copies
+    };
     if (payload.jobId) {
       db.labels.updatePrintJobStatus(payload.jobId, "sent", null);
     }
-    const res = await printLabelHtml(payload);
+    const res = await printLabelHtml(safePayload);
     if (payload.jobId) {
       if (res.success) {
         db.labels.updatePrintJobStatus(payload.jobId, "completed", null);
@@ -1103,9 +1474,21 @@ function registerHandlers() {
     return res;
   });
 
-  protectedHandle("labels:export-pdf", (_event, payload: { html: string; pageWidthMm: number; pageHeightMm: number; defaultFilename?: string }) =>
-    exportLabelPdf(mainWindow, payload)
-  );
+  protectedHandle("labels:export-pdf", (_event, payload: { html: string; pageWidthMm: number; pageHeightMm: number; defaultFilename?: string }) => {
+    if (!payload || typeof payload.html !== "string" || !payload.html.trim()) throw new Error("HTML de etiqueta inválido.");
+    if (payload.html.length > 10 * 1024 * 1024) throw new Error("Conteúdo de exportação excede o limite de 10 MB.");
+    const widthMm = Number(payload.pageWidthMm);
+    const heightMm = Number(payload.pageHeightMm);
+    if (!Number.isFinite(widthMm) || widthMm < 10 || widthMm > 300 || !Number.isFinite(heightMm) || heightMm < 10 || heightMm > 300) {
+      throw new Error("Dimensões de página da etiqueta inválidas (10 a 300 mm).");
+    }
+    return exportLabelPdf(mainWindow, {
+      html: payload.html,
+      pageWidthMm: widthMm,
+      pageHeightMm: heightMm,
+      defaultFilename: typeof payload.defaultFilename === "string" ? path.basename(payload.defaultFilename) : undefined
+    });
+  });
 
   protectedHandle("labels:print-calibration-test", async (_event, params) => {
     const html = buildCalibrationTestHtml(params);
@@ -1136,13 +1519,16 @@ function registerHandlers() {
   });
 
   protectedHandle("labels:export-template-file", async (_event, payload: { fileName: string; content: string }) => {
+    const safeName = path.basename(String(payload?.fileName || "modelo-etiqueta.smkon-label.json").replace(/[<>:"/\\|?*]/g, "_"));
+    const content = String(payload?.content || "");
+    if (content.length > 5 * 1024 * 1024) throw new Error("Modelo excede o limite de 5 MB.");
     const result = await dialog.showSaveDialog(mainWindow!, {
       title: "Exportar modelo de etiqueta",
-      defaultPath: payload.fileName || "modelo-etiqueta.smkon-label.json",
+      defaultPath: safeName || "modelo-etiqueta.smkon-label.json",
       filters: [{ name: "Modelo SMKON", extensions: ["json", "smkon-label.json"] }]
     });
     if (result.canceled || !result.filePath) return { canceled: true };
-    fs.writeFileSync(result.filePath, payload.content, "utf8");
+    fs.writeFileSync(result.filePath, content, "utf8");
     return { canceled: false, filePath: result.filePath };
   });
 
@@ -1273,6 +1659,7 @@ function registerHandlers() {
       filters: [{ name: "Planilha CSV", extensions: ["csv", "txt"] }]
     });
     if (pick.canceled || !pick.filePaths[0]) return { canceled: true };
+    if (fs.statSync(pick.filePaths[0]).size > 15 * 1024 * 1024) throw new Error("Arquivo CSV excede o limite de 15 MB.");
     const text = fs.readFileSync(pick.filePaths[0], "utf8");
     const result = db.universal.importProductsCsv(text, sessions.get(event.sender.id));
     return { canceled: false, ...result };
@@ -1285,9 +1672,19 @@ function registerHandlers() {
       filters: [{ name: "XML NF-e", extensions: ["xml"] }]
     });
     if (pick.canceled || !pick.filePaths[0]) return { canceled: true };
+    if (fs.statSync(pick.filePaths[0]).size > 15 * 1024 * 1024) throw new Error("Arquivo XML excede o limite de 15 MB.");
+    const markup = Number(defaultMarkupPct);
+    const safeMarkup = Number.isFinite(markup) ? Math.min(1000, Math.max(0, markup)) : 50;
     const xml = fs.readFileSync(pick.filePaths[0], "utf8");
-    const result = db.universal.importNfeXmlPurchase(xml, defaultMarkupPct, sessions.get(event.sender.id));
+    const result = db.universal.importNfeXmlPurchase(xml, safeMarkup, sessions.get(event.sender.id));
     return { canceled: false, ...result };
+  });
+
+  protectedHandle("app:open-external", async (_event, url: string) => {
+    const clean = String(url || "").trim();
+    if (!/^https:\/\//i.test(clean)) throw new Error("Apenas links HTTPS são permitidos.");
+    await shell.openExternal(clean);
+    return { success: true };
   });
 
   protectedHandle("customer-display:open", (_event, payload) => openOrUpdateCustomerDisplay(payload, true));
@@ -1310,7 +1707,7 @@ function registerHandlers() {
   protectedHandle("diagnostics:export", async () => {
     const save = await dialog.showSaveDialog(mainWindow!, {
       title: "Exportar pacote de diagnóstico SMKON PDV",
-      defaultPath: `smkon-diagnostico-${new Date().toISOString().slice(0, 10)}.txt`,
+      defaultPath: `smkon-diagnostico-${(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })()}.txt`,
       filters: [{ name: "Relatório de texto", extensions: ["txt", "log"] }]
     });
     if (save.canceled || !save.filePath) return { canceled: true };
@@ -1328,12 +1725,26 @@ function registerHandlers() {
 
   protectedHandle("license:status", () => {
     const fp = getDeviceFingerprint();
+    const pubKey = process.env.SMKON_LICENSE_PUBLIC_KEY_PEM || "";
     let token: SignedLicenseToken | null = null;
     try {
       const raw = fs.readFileSync(getLicensePath(), "utf8");
       token = JSON.parse(raw) as SignedLicenseToken;
     } catch {
       token = null;
+    }
+    if (token && pubKey && !verifyEd25519LicenseSignature(token, pubKey)) {
+      return {
+        deviceFingerprint: fp,
+        licenseId: token?.payload?.licenseId || null,
+        expiresAt: token?.payload?.expiresAt || null,
+        valid: false,
+        status: "revoked",
+        plan: token?.payload?.plan || null,
+        canOperatePos: false,
+        daysRemaining: 0,
+        message: "Assinatura criptográfica Ed25519 inválida. Solicite um token oficial SMKON."
+      };
     }
     const evaluation = evaluateLicense(token, fp);
     return {
@@ -1346,13 +1757,60 @@ function registerHandlers() {
 
   protectedHandle("license:save", (_event, rawJson: string) => {
     const parsed = JSON.parse(String(rawJson || "")) as SignedLicenseToken;
-    if (!parsed?.payload?.licenseId || !parsed?.payload?.plan) {
+    if (!parsed?.payload?.licenseId || !parsed?.payload?.plan || !parsed?.signature) {
       throw new Error("Token de licença inválido. Informe o JSON assinado fornecido pela SMKON.");
+    }
+    const pubKey = process.env.SMKON_LICENSE_PUBLIC_KEY_PEM || "";
+    if (pubKey && !verifyEd25519LicenseSignature(parsed, pubKey)) {
+      throw new Error("Assinatura digital Ed25519 da licença inválida ou adulterada.");
     }
     const fp = getDeviceFingerprint();
     const evaluation = evaluateLicense(parsed, fp);
+    if (!evaluation.valid) {
+      throw new Error(evaluation.message);
+    }
     fs.writeFileSync(getLicensePath(), JSON.stringify(parsed, null, 2), { encoding: "utf8", mode: 0o600 });
     logger.info("license", "Licença atualizada localmente", { licenseId: parsed.payload.licenseId, plan: parsed.payload.plan, status: evaluation.status });
     return { deviceFingerprint: fp, licenseId: parsed.payload.licenseId, expiresAt: parsed.payload.expiresAt, ...evaluation };
+  });
+
+  protectedHandle("license:check-online", async () => {
+    const fp = getDeviceFingerprint();
+    const baseUrl = (process.env.SMKON_LICENSE_API_URL || "https://xupnslgygooozxfslaau.supabase.co/functions/v1/pix-license-webhook").replace(/\/+$/, "");
+    const url = `${baseUrl}?deviceFingerprint=${encodeURIComponent(fp)}`;
+    const body = await new Promise<string>((resolve, reject) => {
+      const req = https.get(url, { timeout: 12_000 }, (res) => {
+        let data = "";
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => resolve(data));
+      });
+      req.on("error", (err) => reject(new Error(`Sem conexão com o servidor de licenças SMKON: ${err.message}`)));
+      req.on("timeout", () => { req.destroy(); reject(new Error("Tempo esgotado ao consultar servidor de licenças SMKON.")); });
+    });
+    const json = JSON.parse(body || "{}") as { activated?: boolean; token?: SignedLicenseToken; message?: string };
+    if (!json.activated || !json.token?.payload?.licenseId || !json.token?.signature) {
+      return {
+        activated: false,
+        message: json.message || "Nenhuma licença paga encontrada para este terminal ainda."
+      };
+    }
+    const pubKey = process.env.SMKON_LICENSE_PUBLIC_KEY_PEM || "";
+    if (pubKey && !verifyEd25519LicenseSignature(json.token, pubKey)) {
+      throw new Error("O servidor retornou um token com assinatura Ed25519 inválida.");
+    }
+    const evaluation = evaluateLicense(json.token, fp);
+    if (!evaluation.valid) {
+      throw new Error(evaluation.message);
+    }
+    fs.writeFileSync(getLicensePath(), JSON.stringify(json.token, null, 2), { encoding: "utf8", mode: 0o600 });
+    logger.info("license", "Licença ativada automaticamente via PIX online", { licenseId: json.token.payload.licenseId, plan: json.token.payload.plan });
+    return {
+      activated: true,
+      license: { deviceFingerprint: fp, licenseId: json.token.payload.licenseId, expiresAt: json.token.payload.expiresAt, ...evaluation }
+    };
+  });
+
+  protectedHandle("scale:read-weight", async (_event, comPort: string, baudRate?: number) => {
+    return readWeightFromSerialScale(comPort, baudRate);
   });
 }

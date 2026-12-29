@@ -15,16 +15,93 @@ import { exportSingleLabelPngDataUrl, exportSingleLabelSvg, renderPrintDocumentH
 import { analyzeReferenceLabelImage } from "./imageAssist";
 
 const PX_PER_MM = 3.7795275591;
+const DRAFT_HISTORY_LIMIT = 49;
+const TYPING_COALESCE_MS = 900;
+
+const DEFAULT_CANVAS_SETTINGS: LabelCanvasSettings = {
+  backgroundColor: "#ffffff",
+  gridMm: 1,
+  snapToGrid: true,
+  snapToElements: true,
+  safeMarginMm: 1.5
+};
+
+const FONT_FAMILIES = [
+  "Arial",
+  "Helvetica",
+  "Verdana",
+  "Tahoma",
+  "Trebuchet MS",
+  "Georgia",
+  "Times New Roman",
+  "Courier New",
+  "Manrope"
+];
 
 interface Props {
   template: LabelTemplateRecord;
   products: Product[];
   store: StoreSettings | null;
   paperProfiles: LabelPaperProfileRecord[];
-  userRole: "admin" | "operator";
+  userRole: "admin" | "manager" | "operator";
   onSaveTemplate: (tpl: Partial<LabelTemplateRecord> & { createVersion?: boolean; changeNote?: string }) => Promise<LabelTemplateRecord>;
   onNotify: (msg: string) => void;
   onJobCreated?: () => void;
+}
+
+interface LabelDraft {
+  name: string;
+  category: string;
+  widthMm: number;
+  heightMm: number;
+  paperProfileId: string;
+  elements: LabelElement[];
+  settings: LabelCanvasSettings;
+  savedAt: number;
+}
+
+function draftStorageKey(templateId: string): string {
+  return `smkon_label_draft_${templateId}`;
+}
+
+function buildTemplateSignature(data: {
+  name: string;
+  category: string;
+  widthMm: number;
+  heightMm: number;
+  paperProfileId: string;
+  elements: LabelElement[];
+  settings: LabelCanvasSettings;
+}): string {
+  return JSON.stringify(data);
+}
+
+function readDraft(templateId: string): LabelDraft | null {
+  try {
+    const raw = localStorage.getItem(draftStorageKey(templateId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LabelDraft> | null;
+    if (!parsed || !Array.isArray(parsed.elements) || typeof parsed.name !== "string") return null;
+    const widthMm = Number(parsed.widthMm);
+    const heightMm = Number(parsed.heightMm);
+    if (!Number.isFinite(widthMm) || widthMm <= 0 || !Number.isFinite(heightMm) || heightMm <= 0) return null;
+    return {
+      name: parsed.name,
+      category: typeof parsed.category === "string" ? parsed.category : "Produtos",
+      widthMm,
+      heightMm,
+      paperProfileId: typeof parsed.paperProfileId === "string" ? parsed.paperProfileId : "",
+      elements: parsed.elements,
+      settings: parsed.settings && typeof parsed.settings === "object" ? parsed.settings : DEFAULT_CANVAS_SETTINGS,
+      savedAt: Number(parsed.savedAt) || 0
+    };
+  } catch {
+    return null;
+  }
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
 }
 
 const TOOLBOX_ITEMS: Array<{ type: LabelElementType; label: string; group: string }> = [
@@ -88,7 +165,7 @@ export function LabelDesigner({
   const [paperProfileId, setPaperProfileId] = useState<string>(template.paper_profile_id || "");
   const [elements, setElements] = useState<LabelElement[]>(() => safeParseJson(template.elements_json, []));
   const [settings, setSettings] = useState<LabelCanvasSettings>(() =>
-    safeParseJson(template.settings_json, { backgroundColor: "#ffffff", gridMm: 1, snapToGrid: true, snapToElements: true, safeMarginMm: 1.5 })
+    safeParseJson(template.settings_json, DEFAULT_CANVAS_SETTINGS)
   );
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -99,50 +176,150 @@ export function LabelDesigner({
   const [previewProductId, setPreviewProductId] = useState<string>(products[0]?.id || "");
   const [guides, setGuides] = useState<{ x?: number; y?: number }>({});
   const [saving, setSaving] = useState(false);
+  const [savedSignature, setSavedSignature] = useState("");
+  const [restoredDraft, setRestoredDraft] = useState(false);
 
-  // Undo / Redo
+  // Undo / Redo — refs como fonte de verdade para não depender de setState aninhado (StrictMode-safe).
   const [history, setHistory] = useState<LabelElement[][]>([]);
   const [future, setFuture] = useState<LabelElement[][]>([]);
+  const historyRef = useRef<LabelElement[][]>([]);
+  const futureRef = useRef<LabelElement[][]>([]);
+  const elementsRef = useRef<LabelElement[]>(elements);
+  const lastEditRef = useRef<{ key: string; at: number } | null>(null);
+  const zoomRef = useRef(zoom);
+  const settingsRef = useRef(settings);
+  zoomRef.current = zoom;
+  settingsRef.current = settings;
+  const dragState = useRef<{
+    mode: "move" | "resize";
+    elId: string;
+    startX: number;
+    startY: number;
+    origPositions: Map<string, { x: number; y: number; width: number; height: number }>;
+    targets: Array<{ x: number; y: number; width: number; height: number }>;
+    historyRecorded: boolean;
+  } | null>(null);
 
-  const commitElements = useCallback((next: LabelElement[], recordUndo = true) => {
-    setElements((prev) => {
-      if (recordUndo) {
-        setHistory((h) => [...h.slice(-49), prev]);
+  const currentSignature = useMemo(
+    () => buildTemplateSignature({ name, category, widthMm, heightMm, paperProfileId, elements, settings }),
+    [name, category, widthMm, heightMm, paperProfileId, elements, settings]
+  );
+  const isDirty = savedSignature !== "" && currentSignature !== savedSignature;
+  const dirtyRef = useRef(isDirty);
+  dirtyRef.current = isDirty;
+
+  const recordHistorySnapshot = useCallback((prev: LabelElement[], coalesceKey?: string) => {
+    const now = Date.now();
+    if (coalesceKey && lastEditRef.current && lastEditRef.current.key === coalesceKey && now - lastEditRef.current.at <= TYPING_COALESCE_MS) {
+      // Digitação contínua no mesmo campo: mantém apenas um ponto de undo para a rajada.
+      lastEditRef.current = { key: coalesceKey, at: now };
+      if (futureRef.current.length) {
+        futureRef.current = [];
         setFuture([]);
       }
-      return next;
-    });
+      return;
+    }
+    lastEditRef.current = coalesceKey ? { key: coalesceKey, at: now } : null;
+    historyRef.current = [...historyRef.current.slice(-DRAFT_HISTORY_LIMIT), prev];
+    futureRef.current = [];
+    setHistory(historyRef.current);
+    setFuture([]);
   }, []);
 
-  // Sync when switching templates
+  const commitElements = useCallback((
+    updater: LabelElement[] | ((prev: LabelElement[]) => LabelElement[]),
+    recordUndo = true,
+    coalesceKey?: string
+  ) => {
+    const prev = elementsRef.current;
+    const next = typeof updater === "function" ? updater(prev) : updater;
+    if (next === prev) return;
+    if (recordUndo) recordHistorySnapshot(prev, coalesceKey);
+    elementsRef.current = next;
+    setElements(next);
+  }, [recordHistorySnapshot]);
+
+  // Sync when switching templates (restaura rascunho local não salvo, se existir)
   useEffect(() => {
-    setName(template.name);
-    setCategory(template.category);
-    setWidthMm(template.width_mm);
-    setHeightMm(template.height_mm);
-    setPaperProfileId(template.paper_profile_id || "");
     const parsedEls = safeParseJson<LabelElement[]>(template.elements_json, []);
-    setElements(parsedEls);
-    setSettings(safeParseJson(template.settings_json, { backgroundColor: "#ffffff", gridMm: 1, snapToGrid: true, snapToElements: true, safeMarginMm: 1.5 }));
+    const parsedSettings = safeParseJson<LabelCanvasSettings>(template.settings_json, DEFAULT_CANVAS_SETTINGS);
+    const base = {
+      name: template.name,
+      category: template.category,
+      widthMm: template.width_mm,
+      heightMm: template.height_mm,
+      paperProfileId: template.paper_profile_id || "",
+      elements: parsedEls,
+      settings: parsedSettings
+    };
+    const baseSig = buildTemplateSignature(base);
+    const draft = readDraft(template.id);
+    let initial = base;
+    let restored = false;
+    if (draft) {
+      const draftState = {
+        name: draft.name,
+        category: draft.category,
+        widthMm: draft.widthMm,
+        heightMm: draft.heightMm,
+        paperProfileId: draft.paperProfileId,
+        elements: draft.elements,
+        settings: draft.settings
+      };
+      if (buildTemplateSignature(draftState) !== baseSig) {
+        initial = draftState;
+        restored = true;
+      } else {
+        try { localStorage.removeItem(draftStorageKey(template.id)); } catch { /* ignora quota/privacidade */ }
+      }
+    }
+    setName(initial.name);
+    setCategory(initial.category);
+    setWidthMm(initial.widthMm);
+    setHeightMm(initial.heightMm);
+    setPaperProfileId(initial.paperProfileId);
+    setElements(initial.elements);
+    elementsRef.current = initial.elements;
+    setSettings(initial.settings);
+    settingsRef.current = initial.settings;
     setSelectedIds([]);
+    historyRef.current = [];
+    futureRef.current = [];
     setHistory([]);
     setFuture([]);
+    lastEditRef.current = null;
+    dragState.current = null;
+    setGuides({});
+    setSavedSignature(baseSig);
+    setRestoredDraft(restored);
+    if (restored) onNotify("Rascunho não salvo restaurado.");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [template.id]);
 
-  // Auto-save draft to localStorage
+  // Auto-save draft only when there are unsaved changes
   useEffect(() => {
+    if (!isDirty) return;
     const t = setTimeout(() => {
       try {
-        localStorage.setItem(
-          `smkon_label_draft_${template.id}`,
-          JSON.stringify({ name, category, widthMm, heightMm, elements, settings, savedAt: Date.now() })
-        );
+        const draft: LabelDraft = { name, category, widthMm, heightMm, paperProfileId, elements, settings, savedAt: Date.now() };
+        localStorage.setItem(draftStorageKey(template.id), JSON.stringify(draft));
       } catch {
         // ignore quota errors
       }
     }, 600);
     return () => clearTimeout(t);
-  }, [template.id, name, category, widthMm, heightMm, elements, settings]);
+  }, [template.id, isDirty, currentSignature, name, category, widthMm, heightMm, paperProfileId, elements, settings]);
+
+  // Aviso ao fechar janela com alterações não salvas
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!dirtyRef.current) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
 
   const previewProduct = useMemo(
     () => products.find((p) => p.id === previewProductId) || products[0] || {
@@ -175,24 +352,32 @@ export function LabelDesigner({
   const primaryEl = selectedElements.length === 1 ? selectedElements[0] : null;
 
   const undo = useCallback(() => {
-    setHistory((h) => {
-      if (!h.length) return h;
-      const prev = h[h.length - 1];
-      setFuture((f) => [elements, ...f.slice(0, 49)]);
-      setElements(prev);
-      return h.slice(0, -1);
-    });
-  }, [elements]);
+    const h = historyRef.current;
+    if (!h.length) return;
+    const prev = h[h.length - 1];
+    const current = elementsRef.current;
+    historyRef.current = h.slice(0, -1);
+    futureRef.current = [current, ...futureRef.current.slice(0, DRAFT_HISTORY_LIMIT)];
+    lastEditRef.current = null;
+    elementsRef.current = prev;
+    setHistory(historyRef.current);
+    setFuture(futureRef.current);
+    setElements(prev);
+  }, []);
 
   const redo = useCallback(() => {
-    setFuture((f) => {
-      if (!f.length) return f;
-      const next = f[0];
-      setHistory((h) => [...h.slice(-49), elements]);
-      setElements(next);
-      return f.slice(1);
-    });
-  }, [elements]);
+    const f = futureRef.current;
+    if (!f.length) return;
+    const next = f[0];
+    const current = elementsRef.current;
+    futureRef.current = f.slice(1);
+    historyRef.current = [...historyRef.current.slice(-DRAFT_HISTORY_LIMIT), current];
+    lastEditRef.current = null;
+    elementsRef.current = next;
+    setHistory(historyRef.current);
+    setFuture(futureRef.current);
+    setElements(next);
+  }, []);
 
   const addElement = async (type: LabelElementType) => {
     const id = `el-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -250,28 +435,31 @@ export function LabelDesigner({
       opacity: 1,
       ...d
     };
-    commitElements([...elements, newEl]);
+    commitElements((prev) => [...prev, newEl]);
     setSelectedIds([id]);
   };
 
-  const updateSelected = (patch: Partial<LabelElement>, recordUndo = true) => {
+  const updateSelected = (patch: Partial<LabelElement>, recordUndo = true, editKey?: string) => {
     if (!selectedIds.length) return;
+    const ids = selectedIds;
     commitElements(
-      elements.map((el) => (selectedIds.includes(el.id) && !el.locked ? { ...el, ...patch } : el)),
-      recordUndo
+      (prev) => prev.map((el) => (ids.includes(el.id) && !el.locked ? { ...el, ...patch } : el)),
+      recordUndo,
+      editKey
     );
   };
 
   const deleteSelected = useCallback(() => {
     if (!selectedIds.length) return;
-    commitElements(elements.filter((e) => !selectedIds.includes(e.id) || e.locked));
+    const ids = selectedIds;
+    commitElements((prev) => prev.filter((e) => !ids.includes(e.id) || e.locked));
     setSelectedIds([]);
-  }, [elements, selectedIds, commitElements]);
+  }, [selectedIds, commitElements]);
 
   const duplicateSelected = useCallback(() => {
     if (!selectedIds.length) return;
-    let maxZ = elements.reduce((m, e) => Math.max(m, e.zIndex || 0), 0);
-    const clones = elements
+    let maxZ = elementsRef.current.reduce((m, e) => Math.max(m, e.zIndex || 0), 0);
+    const clones = elementsRef.current
       .filter((e) => selectedIds.includes(e.id))
       .map((e) => ({
         ...e,
@@ -282,33 +470,36 @@ export function LabelDesigner({
         zIndex: ++maxZ,
         locked: false
       }));
-    commitElements([...elements, ...clones]);
+    commitElements((prev) => [...prev, ...clones]);
     setSelectedIds(clones.map((c) => c.id));
-  }, [elements, selectedIds, commitElements]);
+  }, [selectedIds, commitElements]);
 
   const groupSelected = () => {
     if (selectedIds.length < 2) return;
     const gid = `grp-${Date.now()}`;
-    commitElements(elements.map((e) => (selectedIds.includes(e.id) ? { ...e, groupId: gid } : e)));
+    const ids = selectedIds;
+    commitElements((prev) => prev.map((e) => (ids.includes(e.id) ? { ...e, groupId: gid } : e)));
   };
 
   const ungroupSelected = () => {
     const gids = new Set(selectedElements.map((e) => e.groupId).filter(Boolean));
     if (!gids.size) return;
-    commitElements(elements.map((e) => (e.groupId && gids.has(e.groupId) ? { ...e, groupId: undefined } : e)));
+    commitElements((prev) => prev.map((e) => (e.groupId && gids.has(e.groupId) ? { ...e, groupId: undefined } : e)));
   };
 
   const alignSelected = (mode: "left" | "center" | "right" | "top" | "middle" | "bottom") => {
     if (!selectedIds.length) return;
-    commitElements(
-      elements.map((el) => {
-        if (!selectedIds.includes(el.id) || el.locked) return el;
-        if (mode === "left") return { ...el, x: settings.safeMarginMm ?? 1.5 };
+    const ids = selectedIds;
+    const margin = settings.safeMarginMm ?? 1.5;
+    commitElements((prev) =>
+      prev.map((el) => {
+        if (!ids.includes(el.id) || el.locked) return el;
+        if (mode === "left") return { ...el, x: margin };
         if (mode === "center") return { ...el, x: Math.round(((widthMm - el.width) / 2) * 10) / 10 };
-        if (mode === "right") return { ...el, x: Math.round((widthMm - el.width - (settings.safeMarginMm ?? 1.5)) * 10) / 10 };
-        if (mode === "top") return { ...el, y: settings.safeMarginMm ?? 1.5 };
+        if (mode === "right") return { ...el, x: Math.round((widthMm - el.width - margin) * 10) / 10 };
+        if (mode === "top") return { ...el, y: margin };
         if (mode === "middle") return { ...el, y: Math.round(((heightMm - el.height) / 2) * 10) / 10 };
-        return { ...el, y: Math.round((heightMm - el.height - (settings.safeMarginMm ?? 1.5)) * 10) / 10 };
+        return { ...el, y: Math.round((heightMm - el.height - margin) * 10) / 10 };
       })
     );
   };
@@ -322,8 +513,8 @@ export function LabelDesigner({
     const step = span / (sorted.length - 1);
     const posMap = new Map<string, number>();
     sorted.forEach((el, idx) => posMap.set(el.id, Math.round(((axis === "h" ? first.x : first.y) + step * idx) * 10) / 10));
-    commitElements(
-      elements.map((el) => {
+    commitElements((prev) =>
+      prev.map((el) => {
         if (!posMap.has(el.id) || el.locked) return el;
         return axis === "h" ? { ...el, x: posMap.get(el.id)! } : { ...el, y: posMap.get(el.id)! };
       })
@@ -347,7 +538,7 @@ export function LabelDesigner({
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
         if (clipboard.length) {
           e.preventDefault();
-          let maxZ = elements.reduce((m, el) => Math.max(m, el.zIndex || 0), 0);
+          let maxZ = elementsRef.current.reduce((m, el) => Math.max(m, el.zIndex || 0), 0);
           const pasted = clipboard.map((c) => ({
             ...c,
             id: `el-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -356,7 +547,7 @@ export function LabelDesigner({
             zIndex: ++maxZ,
             locked: false
           }));
-          commitElements([...elements, ...pasted]);
+          commitElements((prev) => [...prev, ...pasted]);
           setSelectedIds(pasted.map((p) => p.id));
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
@@ -370,9 +561,10 @@ export function LabelDesigner({
         const step = e.shiftKey ? 2 : 0.5;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        commitElements(
-          elements.map((el) =>
-            selectedIds.includes(el.id) && !el.locked
+        const ids = selectedIds;
+        commitElements((prev) =>
+          prev.map((el) =>
+            ids.includes(el.id) && !el.locked
               ? { ...el, x: Math.round((el.x + dx) * 10) / 10, y: Math.round((el.y + dy) * 10) / 10 }
               : el
           )
@@ -383,43 +575,15 @@ export function LabelDesigner({
     return () => window.removeEventListener("keydown", onKey);
   }, [undo, redo, selectedElements, clipboard, elements, selectedIds, commitElements, duplicateSelected, deleteSelected]);
 
-  // Pointer drag & resize
-  const dragState = useRef<{
-    mode: "move" | "resize";
-    elId: string;
-    startX: number;
-    startY: number;
-    origPositions: Map<string, { x: number; y: number; width: number; height: number }>;
-  } | null>(null);
-
-  const snapValue = (val: number, axis: "x" | "y", selfId: string): number => {
-    let next = val;
-    if (settings.snapToGrid) {
-      const grid = settings.gridMm || 1;
-      next = Math.round(next / grid) * grid;
-    }
-    if (settings.snapToElements) {
-      for (const other of elements) {
-        if (other.id === selfId) continue;
-        const target = axis === "x" ? other.x : other.y;
-        if (Math.abs(val - target) < 0.7) {
-          next = target;
-          setGuides((g) => ({ ...g, [axis]: target }));
-          return Math.round(next * 100) / 100;
-        }
-      }
-    }
-    setGuides((g) => ({ ...g, [axis]: undefined }));
-    return Math.round(next * 100) / 100;
-  };
-
+  // Pointer drag & resize (listeners estáveis; leem zoom/settings via refs)
   const handleElementPointerDown = (e: React.PointerEvent, el: LabelElement, mode: "move" | "resize") => {
     e.stopPropagation();
+    lastEditRef.current = null;
     const isMulti = e.shiftKey;
     let nextSel = selectedIds;
     if (!selectedIds.includes(el.id)) {
       if (el.groupId) {
-        const groupIds = elements.filter((x) => x.groupId === el.groupId).map((x) => x.id);
+        const groupIds = elementsRef.current.filter((x) => x.groupId === el.groupId).map((x) => x.id);
         nextSel = isMulti ? Array.from(new Set([...selectedIds, ...groupIds])) : groupIds;
       } else {
         nextSel = isMulti ? [...selectedIds, el.id] : [el.id];
@@ -429,40 +593,160 @@ export function LabelDesigner({
     if (el.locked) return;
 
     const origPositions = new Map<string, { x: number; y: number; width: number; height: number }>();
-    for (const item of elements) {
-      if (nextSel.includes(item.id)) {
+    const targets: Array<{ x: number; y: number; width: number; height: number }> = [];
+    for (const item of elementsRef.current) {
+      if (nextSel.includes(item.id) && !item.locked) {
         origPositions.set(item.id, { x: item.x, y: item.y, width: item.width, height: item.height });
+      } else if (!item.locked && item.visible !== false) {
+        targets.push({ x: item.x, y: item.y, width: item.width, height: item.height });
       }
     }
-    dragState.current = { mode, elId: el.id, startX: e.clientX, startY: e.clientY, origPositions };
-    setHistory((h) => [...h.slice(-49), elements]);
-    setFuture([]);
+    dragState.current = {
+      mode,
+      elId: el.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origPositions,
+      targets,
+      historyRecorded: false
+    };
   };
 
   useEffect(() => {
+    const snapMoveAxis = (
+      start: number,
+      size: number,
+      targets: Array<{ x: number; y: number; width: number; height: number }>,
+      axis: "x" | "y",
+      threshold: number
+    ): { value: number; guide?: number } => {
+      const leadEdges = [start, start + size / 2, start + size];
+      let bestDelta = 0;
+      let bestScore = threshold;
+      let guide: number | undefined;
+      for (const t of targets) {
+        const pos = axis === "x" ? t.x : t.y;
+        const len = axis === "x" ? t.width : t.height;
+        const targetEdges = [pos, pos + len / 2, pos + len];
+        for (let i = 0; i < leadEdges.length; i++) {
+          for (let j = 0; j < targetEdges.length; j++) {
+            const diff = targetEdges[j] - leadEdges[i];
+            if (Math.abs(diff) <= bestScore) {
+              bestScore = Math.abs(diff);
+              bestDelta = diff;
+              guide = targetEdges[j];
+            }
+          }
+        }
+      }
+      if (guide === undefined) return { value: start };
+      return { value: start + bestDelta, guide };
+    };
+
+    const snapResizeAxis = (
+      startPos: number,
+      size: number,
+      targets: Array<{ x: number; y: number; width: number; height: number }>,
+      axis: "x" | "y",
+      threshold: number
+    ): { size: number; guide?: number } => {
+      const end = startPos + size;
+      let bestDelta = 0;
+      let bestScore = threshold;
+      let guide: number | undefined;
+      for (const t of targets) {
+        const pos = axis === "x" ? t.x : t.y;
+        const len = axis === "x" ? t.width : t.height;
+        for (const edge of [pos, pos + len / 2, pos + len]) {
+          const diff = edge - end;
+          if (Math.abs(diff) <= bestScore) {
+            bestScore = Math.abs(diff);
+            bestDelta = diff;
+            guide = edge;
+          }
+        }
+      }
+      if (guide === undefined) return { size };
+      return { size: size + bestDelta, guide };
+    };
+
     const onMove = (e: PointerEvent) => {
       const st = dragState.current;
       if (!st) return;
-      const dxMm = (e.clientX - st.startX) / (PX_PER_MM * zoom);
-      const dyMm = (e.clientY - st.startY) / (PX_PER_MM * zoom);
+      const zoomNow = zoomRef.current || 1;
+      const settingsNow = settingsRef.current;
+      const dxMm = (e.clientX - st.startX) / (PX_PER_MM * zoomNow);
+      const dyMm = (e.clientY - st.startY) / (PX_PER_MM * zoomNow);
+      const leaderOrig = st.origPositions.get(st.elId);
+      if (!leaderOrig) return;
 
-      setElements((prev) =>
-        prev.map((el) => {
+      if (!st.historyRecorded) {
+        st.historyRecorded = true;
+        recordHistorySnapshot(elementsRef.current, undefined);
+      }
+
+      let guideX: number | undefined;
+      let guideY: number | undefined;
+      const grid = Math.max(0.1, Number(settingsNow.gridMm) || 1);
+
+      if (st.mode === "move") {
+        let targetX = leaderOrig.x + dxMm;
+        let targetY = leaderOrig.y + dyMm;
+        if (settingsNow.snapToGrid) {
+          targetX = Math.round(targetX / grid) * grid;
+          targetY = Math.round(targetY / grid) * grid;
+        }
+        if (settingsNow.snapToElements && st.targets.length) {
+          const snappedX = snapMoveAxis(targetX, leaderOrig.width, st.targets, "x", 0.7);
+          targetX = snappedX.value;
+          guideX = snappedX.guide;
+          const snappedY = snapMoveAxis(targetY, leaderOrig.height, st.targets, "y", 0.7);
+          targetY = snappedY.value;
+          guideY = snappedY.guide;
+        }
+        // Aplica o mesmo deslocamento a todos os selecionados preservando alinhamento relativo.
+        const deltaX = targetX - leaderOrig.x;
+        const deltaY = targetY - leaderOrig.y;
+        const next = elementsRef.current.map((el) => {
           const orig = st.origPositions.get(el.id);
           if (!orig || el.locked) return el;
-          if (st.mode === "move") {
-            const nx = el.id === st.elId ? snapValue(orig.x + dxMm, "x", el.id) : Math.round((orig.x + dxMm) * 10) / 10;
-            const ny = el.id === st.elId ? snapValue(orig.y + dyMm, "y", el.id) : Math.round((orig.y + dyMm) * 10) / 10;
-            return { ...el, x: nx, y: ny };
-          }
-          // resize
+          return { ...el, x: round2(orig.x + deltaX), y: round2(orig.y + deltaY) };
+        });
+        elementsRef.current = next;
+        setElements(next);
+      } else {
+        let targetW = Math.max(1.5, leaderOrig.width + dxMm);
+        let targetH = Math.max(0.4, leaderOrig.height + dyMm);
+        if (settingsNow.snapToGrid) {
+          targetW = Math.round(targetW / grid) * grid;
+          targetH = Math.round(targetH / grid) * grid;
+        }
+        if (settingsNow.snapToElements && st.targets.length) {
+          const snappedW = snapResizeAxis(leaderOrig.x, targetW, st.targets, "x", 0.7);
+          targetW = snappedW.size;
+          guideX = snappedW.guide;
+          const snappedH = snapResizeAxis(leaderOrig.y, targetH, st.targets, "y", 0.7);
+          targetH = snappedH.size;
+          guideY = snappedH.guide;
+        }
+        targetW = Math.max(1.5, targetW);
+        targetH = Math.max(0.4, targetH);
+        const dw = targetW - leaderOrig.width;
+        const dh = targetH - leaderOrig.height;
+        // Mantém rotation e demais propriedades; redimensiona selecionados mantendo proporção dos deltas.
+        const next = elementsRef.current.map((el) => {
+          const orig = st.origPositions.get(el.id);
+          if (!orig || el.locked) return el;
           return {
             ...el,
-            width: Math.max(1.5, Math.round((orig.width + dxMm) * 10) / 10),
-            height: Math.max(0.4, Math.round((orig.height + dyMm) * 10) / 10)
+            width: Math.max(1.5, round2(orig.width + dw)),
+            height: Math.max(0.4, round2(orig.height + dh))
           };
-        })
-      );
+        });
+        elementsRef.current = next;
+        setElements(next);
+      }
+      setGuides((prev) => (prev.x === guideX && prev.y === guideY ? prev : { x: guideX, y: guideY }));
     };
     const onUp = () => {
       if (dragState.current) {
@@ -472,11 +756,13 @@ export function LabelDesigner({
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
-  }, [zoom, elements, settings]);
+  }, [recordHistorySnapshot]);
 
   const handleSave = async (createVersion = false) => {
     setSaving(true);
@@ -493,12 +779,46 @@ export function LabelDesigner({
         createVersion,
         changeNote: createVersion ? "Versão salva pelo Designer" : undefined
       });
+      try { localStorage.removeItem(draftStorageKey(template.id)); } catch { /* ignora */ }
+      setSavedSignature(buildTemplateSignature({ name, category, widthMm, heightMm, paperProfileId, elements, settings }));
+      setRestoredDraft(false);
       onNotify(createVersion ? "Nova versão do modelo salva." : "Modelo salvo com sucesso.");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Erro ao salvar modelo.");
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleDiscardDraft = () => {
+    try { localStorage.removeItem(draftStorageKey(template.id)); } catch { /* ignora */ }
+    const els = safeParseJson<LabelElement[]>(template.elements_json, []);
+    const st = safeParseJson<LabelCanvasSettings>(template.settings_json, DEFAULT_CANVAS_SETTINGS);
+    const base = {
+      name: template.name,
+      category: template.category,
+      widthMm: template.width_mm,
+      heightMm: template.height_mm,
+      paperProfileId: template.paper_profile_id || ""
+    };
+    setName(base.name);
+    setCategory(base.category);
+    setWidthMm(base.widthMm);
+    setHeightMm(base.heightMm);
+    setPaperProfileId(base.paperProfileId);
+    setElements(els);
+    elementsRef.current = els;
+    setSettings(st);
+    settingsRef.current = st;
+    historyRef.current = [];
+    futureRef.current = [];
+    setHistory([]);
+    setFuture([]);
+    lastEditRef.current = null;
+    setSelectedIds([]);
+    setSavedSignature(buildTemplateSignature({ ...base, elements: els, settings: st }));
+    setRestoredDraft(false);
+    onNotify("Rascunho descartado.");
   };
 
   const handleExport = async (kind: "pdf" | "svg" | "png" | "json") => {
@@ -618,7 +938,9 @@ export function LabelDesigner({
     if (!settings.referenceImage?.dataUrl) return;
     const detected = await analyzeReferenceLabelImage(settings.referenceImage.dataUrl, widthMm, heightMm);
     if (detected.length) {
-      commitElements([...elements, ...detected]);
+      const maxZ = elementsRef.current.reduce((m, e) => Math.max(m, e.zIndex || 0), 0);
+      const withZ = detected.map((el, idx) => ({ ...el, zIndex: maxZ + idx + 1 }));
+      commitElements((prev) => [...prev, ...withZ]);
       onNotify(`${detected.length} elemento(s) editáveis gerados a partir da imagem.`);
     }
   };
@@ -667,7 +989,12 @@ export function LabelDesigner({
           <button type="button" className="secondary sm" onClick={() => handleExport("svg")} title="Exportar SVG">SVG</button>
           <button type="button" className="secondary sm" onClick={() => handleExport("json")} title="Exportar Modelo JSON">JSON</button>
           <button type="button" className="secondary sm" onClick={handleQuickPrint}><Printer size={14} /> Imprimir</button>
-          {userRole === "admin" && (
+          {restoredDraft && (
+            <button type="button" className="secondary sm" onClick={handleDiscardDraft} title="Descartar rascunho restaurado e voltar ao modelo salvo">
+              Descartar rascunho
+            </button>
+          )}
+          {(userRole === "admin" || userRole === "manager") && (
             <button type="button" className="primary sm" disabled={saving} onClick={() => handleSave(true)}>
               <Save size={14} /> {saving ? "Salvando..." : "Salvar"}
             </button>
@@ -689,7 +1016,7 @@ export function LabelDesigner({
             </div>
           </div>
 
-          <div className="lbl-pane-section lbl-layers-section">
+          <div className="lbl-pane-section">
             <h4><Layers size={13} /> Camadas ({elements.length})</h4>
             <div className="lbl-layers-list">
               {[...elements].sort((a, b) => (b.zIndex || 0) - (a.zIndex || 0)).map((el) => (
@@ -700,10 +1027,10 @@ export function LabelDesigner({
                 >
                   <span className="lbl-layer-name">{el.name}</span>
                   <div className="lbl-layer-actions">
-                    <button type="button" onClick={(e) => { e.stopPropagation(); commitElements(elements.map((x) => x.id === el.id ? { ...x, visible: !x.visible } : x)); }} title="Visibilidade">
+                    <button type="button" onClick={(e) => { e.stopPropagation(); commitElements((prev) => prev.map((x) => x.id === el.id ? { ...x, visible: !x.visible } : x)); }} title="Visibilidade">
                       {el.visible === false ? <EyeOff size={12} /> : <Eye size={12} />}
                     </button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); commitElements(elements.map((x) => x.id === el.id ? { ...x, locked: !x.locked } : x)); }} title="Bloquear">
+                    <button type="button" onClick={(e) => { e.stopPropagation(); commitElements((prev) => prev.map((x) => x.id === el.id ? { ...x, locked: !x.locked } : x)); }} title="Bloquear">
                       {el.locked ? <Lock size={12} /> : <Unlock size={12} />}
                     </button>
                   </div>
@@ -714,7 +1041,7 @@ export function LabelDesigner({
         </aside>
 
         {/* Center Canvas */}
-        <div className="lbl-canvas-stage" onPointerDown={() => setSelectedIds([])}>
+        <div className="lbl-canvas-stage" onPointerDown={() => { lastEditRef.current = null; setSelectedIds([]); }}>
           <div className="lbl-preview-bar" onPointerDown={(e) => e.stopPropagation()}>
             <label>
               Produto de visualização:
@@ -957,43 +1284,60 @@ export function LabelDesigner({
             <div className="lbl-prop-card">
               <h4>Propriedades · {primaryEl.name}</h4>
               <div className="lbl-prop-grid2">
-                <label>X (mm)<input type="number" step={0.5} value={primaryEl.x} onChange={(e) => updateSelected({ x: Number(e.target.value) })} /></label>
-                <label>Y (mm)<input type="number" step={0.5} value={primaryEl.y} onChange={(e) => updateSelected({ y: Number(e.target.value) })} /></label>
-                <label>Larg. (mm)<input type="number" step={0.5} min={1} value={primaryEl.width} onChange={(e) => updateSelected({ width: Math.max(1, Number(e.target.value)) })} /></label>
-                <label>Alt. (mm)<input type="number" step={0.5} min={0.2} value={primaryEl.height} onChange={(e) => updateSelected({ height: Math.max(0.2, Number(e.target.value)) })} /></label>
+                <label>X (mm)<input type="number" step={0.5} value={primaryEl.x} onChange={(e) => updateSelected({ x: Number(e.target.value) }, true, `${primaryEl.id}:x`)} /></label>
+                <label>Y (mm)<input type="number" step={0.5} value={primaryEl.y} onChange={(e) => updateSelected({ y: Number(e.target.value) }, true, `${primaryEl.id}:y`)} /></label>
+                <label>Larg. (mm)<input type="number" step={0.5} min={1} value={primaryEl.width} onChange={(e) => updateSelected({ width: Math.max(1, Number(e.target.value)) }, true, `${primaryEl.id}:width`)} /></label>
+                <label>Alt. (mm)<input type="number" step={0.5} min={0.2} value={primaryEl.height} onChange={(e) => updateSelected({ height: Math.max(0.2, Number(e.target.value)) }, true, `${primaryEl.id}:height`)} /></label>
               </div>
               <div className="lbl-prop-grid2">
-                <label><RotateCw size={11} /> Rotação (°)<input type="number" step={15} value={primaryEl.rotation || 0} onChange={(e) => updateSelected({ rotation: Number(e.target.value) })} /></label>
-                <label>Opacidade<input type="number" min={0.1} max={1} step={0.1} value={primaryEl.opacity ?? 1} onChange={(e) => updateSelected({ opacity: Number(e.target.value) })} /></label>
+                <label><RotateCw size={11} /> Rotação (°)<input type="number" step={15} value={primaryEl.rotation || 0} onChange={(e) => updateSelected({ rotation: Number(e.target.value) }, true, `${primaryEl.id}:rotation`)} /></label>
+                <label>Opacidade<input type="number" min={0.1} max={1} step={0.1} value={primaryEl.opacity ?? 1} onChange={(e) => updateSelected({ opacity: Number(e.target.value) }, true, `${primaryEl.id}:opacity`)} /></label>
               </div>
 
               {(primaryEl.type === "text" || primaryEl.type === "dynamic_text" || primaryEl.type === "price" || primaryEl.type === "promo_price" || primaryEl.type === "size" || primaryEl.type === "color" || primaryEl.type === "reference" || primaryEl.type === "expiry" || primaryEl.type === "custom_field") && (
                 <>
                   <label>
                     Texto / Expressão
-                    <input type="text" value={primaryEl.text ?? ""} onChange={(e) => updateSelected({ text: e.target.value })} />
+                    <input
+                      type="text"
+                      value={primaryEl.type === "custom_field" ? (primaryEl.customValue ?? primaryEl.text ?? "") : (primaryEl.text ?? "")}
+                      onChange={(e) => updateSelected(primaryEl.type === "custom_field" ? { text: e.target.value, customValue: e.target.value } : { text: e.target.value }, true, `${primaryEl.id}:text`)}
+                    />
                   </label>
                   <label>
                     Variável dinâmica
                     <select value={primaryEl.variableKey || ""} onChange={(e) => updateSelected({ variableKey: e.target.value || undefined, text: e.target.value ? `{{${e.target.value}}}` : primaryEl.text })}>
                       <option value="">— Texto fixo —</option>
-                      {LABEL_VARIABLES.filter((v) => !v.adminOnly || userRole === "admin").map((v) => (
+                      {LABEL_VARIABLES.filter((v) => !v.adminOnly || userRole === "admin" || userRole === "manager").map((v) => (
                         <option key={v.key} value={v.key}>{v.group}: {v.label}</option>
                       ))}
                     </select>
                   </label>
+                  <label>Família da fonte
+                    <select value={primaryEl.fontFamily || "Arial"} onChange={(e) => updateSelected({ fontFamily: e.target.value })}>
+                      {FONT_FAMILIES.map((f) => <option key={f} value={f}>{f}</option>)}
+                    </select>
+                  </label>
                   <div className="lbl-prop-grid2">
-                    <label>Fonte (pt)<input type="number" min={4} max={72} step={0.5} value={primaryEl.fontSize || 8} onChange={(e) => updateSelected({ fontSize: Number(e.target.value) })} /></label>
+                    <label>Fonte (pt)<input type="number" min={4} max={72} step={0.5} value={primaryEl.fontSize || 8} onChange={(e) => updateSelected({ fontSize: Number(e.target.value) }, true, `${primaryEl.id}:fontSize`)} /></label>
                     <label>Peso
                       <select value={primaryEl.fontWeight || "400"} onChange={(e) => updateSelected({ fontWeight: e.target.value })}>
+                        <option value="300">Leve</option>
                         <option value="400">Normal</option>
+                        <option value="500">Médio</option>
                         <option value="600">Semi-negrito</option>
                         <option value="700">Negrito</option>
                         <option value="800">Extra</option>
                       </select>
                     </label>
+                    <label>Estilo
+                      <select value={primaryEl.fontStyle || "normal"} onChange={(e) => updateSelected({ fontStyle: e.target.value === "italic" ? "italic" : "normal" })}>
+                        <option value="normal">Normal</option>
+                        <option value="italic">Itálico</option>
+                      </select>
+                    </label>
                     <label>Alinhamento
-                      <select value={primaryEl.textAlign || "left"} onChange={(e) => updateSelected({ textAlign: e.target.value as any })}>
+                      <select value={primaryEl.textAlign || "left"} onChange={(e) => updateSelected({ textAlign: e.target.value as LabelElement["textAlign"] })}>
                         <option value="left">Esquerda</option>
                         <option value="center">Centro</option>
                         <option value="right">Direita</option>
@@ -1001,6 +1345,56 @@ export function LabelDesigner({
                     </label>
                     <label>Cor<input type="color" value={primaryEl.color || "#111111"} onChange={(e) => updateSelected({ color: e.target.value })} /></label>
                   </div>
+                </>
+              )}
+
+              {primaryEl.type === "qrcode" && (
+                <>
+                  <label>
+                    Conteúdo do QR Code
+                    <select value={primaryEl.variableKey || "product.sku"} onChange={(e) => updateSelected({ variableKey: e.target.value })}>
+                      <option value="product.sku">SKU do produto</option>
+                      <option value="product.barcode_or_sku">Código de barras ou SKU</option>
+                      <option value="product.barcode">Código de barras</option>
+                      <option value="product.reference">Referência</option>
+                      <option value="product.name">Nome do produto</option>
+                      <option value="general.internal_code">Código interno</option>
+                    </select>
+                  </label>
+                  <div className="lbl-prop-grid2">
+                    <label>Cor<input type="color" value={primaryEl.color || "#111111"} onChange={(e) => updateSelected({ color: e.target.value })} /></label>
+                    <label>Fundo
+                      <input
+                        type="color"
+                        value={primaryEl.backgroundColor && primaryEl.backgroundColor !== "transparent" ? primaryEl.backgroundColor : "#ffffff"}
+                        onChange={(e) => updateSelected({ backgroundColor: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                </>
+              )}
+
+              {(primaryEl.type === "image" || primaryEl.type === "logo") && (
+                <>
+                  {primaryEl.imageDataUrl ? (
+                    <img
+                      src={primaryEl.imageDataUrl}
+                      alt={primaryEl.name}
+                      style={{ maxWidth: "100%", maxHeight: 110, objectFit: "contain", border: "1px solid var(--line)", borderRadius: 6, padding: 4 }}
+                    />
+                  ) : (
+                    <p className="lbl-hint">Nenhuma imagem selecionada.</p>
+                  )}
+                  <button
+                    type="button"
+                    className="secondary sm"
+                    onClick={async () => {
+                      const res = await window.smkon.labelsImportImage();
+                      if (!res.canceled && res.dataUrl) updateSelected({ imageDataUrl: res.dataUrl });
+                    }}
+                  >
+                    <FileImage size={13} /> {primaryEl.imageDataUrl ? "Alterar imagem" : "Escolher imagem"}
+                  </button>
                 </>
               )}
 
@@ -1072,7 +1466,7 @@ export function LabelDesigner({
               <label>Margem de segurança (mm)
                 <input type="number" min={0} max={10} step={0.5} value={settings.safeMarginMm ?? 1.5} onChange={(e) => setSettings((s) => ({ ...s, safeMarginMm: Number(e.target.value) }))} />
               </label>
-              <p className="lbl-hint">Selecione um elemento no canvas para editar suas propriedades, ou arraste da barra esquerda para adicionar.</p>
+              <p className="lbl-hint">Clique em um elemento da barra esquerda para adicioná-lo ao canvas e selecione-o para editar suas propriedades.</p>
             </div>
           )}
         </aside>

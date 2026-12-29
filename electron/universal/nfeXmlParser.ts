@@ -1,5 +1,10 @@
 import { DOMParser } from "@xmldom/xmldom";
 
+function localDateIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 export type ParsedNfeSupplier = {
   cnpj: string;
   name: string;
@@ -100,7 +105,7 @@ export function parseNfeXml(xmlString: string): ParsedNfeDocument {
   }
 
   const rawDate = firstTagText(ide, "dhEmi") || firstTagText(ide, "dEmi");
-  const issueDate = /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : new Date().toISOString().slice(0, 10);
+  const issueDate = /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : localDateIso();
   const xmlTotal = Number(firstTagText(totalNode, "vNF").replace(",", "."));
   const computedTotal = Math.round(items.reduce((sum, it) => sum + Math.round(it.lineTotal * 100), 0)) / 100;
 

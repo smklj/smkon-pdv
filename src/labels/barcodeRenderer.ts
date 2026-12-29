@@ -54,6 +54,25 @@ export function validateBarcodeValue(value: string, format: BarcodeFormatType): 
   }
 }
 
+const MM_TO_PX_96 = 3.7795275591;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function safeSvgColor(value: unknown, fallback: string): string {
+  const s = String(value ?? "").trim();
+  if (s === "transparent") return "transparent";
+  if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+  if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)$/.test(s)) return s;
+  return fallback;
+}
+
+function parseViewBoxWidth(svg: SVGSVGElement): number {
+  const nums = (svg.getAttribute("viewBox") || "")
+    .split(/[\s,]+/)
+    .map((n) => Number(n))
+    .filter((n) => Number.isFinite(n));
+  return nums.length >= 3 ? Math.max(1, nums[2]) : 0;
+}
+
 export function renderBarcodeSvgString(params: {
   value: string;
   format: BarcodeFormatType;
@@ -69,23 +88,40 @@ export function renderBarcodeSvgString(params: {
     return { svg: "", valid: false, error: check.error };
   }
   try {
-    const svgEl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    const pxHeight = Math.max(18, Math.round((params.heightMm || 8) * 3.7795));
-    JsBarcode(svgEl, check.normalizedValue, {
+    const widthMm = Number.isFinite(params.widthMm) && params.widthMm > 0 ? params.widthMm : 30;
+    const heightMm = Number.isFinite(params.heightMm) && params.heightMm > 0 ? params.heightMm : 8;
+    const pxHeight = Math.max(18, Math.round(heightMm * MM_TO_PX_96));
+    const margin = Math.max(0, Math.round((params.marginMm ?? 0.5) * MM_TO_PX_96));
+    const targetWidthPx = Math.max(20, widthMm * MM_TO_PX_96);
+    const baseOptions = {
       format: params.format,
-      lineColor: params.color || "#111111",
-      background: params.backgroundColor && params.backgroundColor !== "transparent" ? params.backgroundColor : "transparent",
-      width: 1.5,
+      lineColor: safeSvgColor(params.color, "#111111"),
+      background:
+        params.backgroundColor && params.backgroundColor !== "transparent"
+          ? safeSvgColor(params.backgroundColor, "#ffffff")
+          : "transparent",
       height: pxHeight,
       displayValue: params.showText !== false,
       font: "Arial",
       fontSize: 11,
       textMargin: 2,
-      margin: Math.max(0, Math.round((params.marginMm ?? 0.5) * 3.7795))
-    });
-    svgEl.setAttribute("width", "100%");
-    svgEl.setAttribute("height", "100%");
+      margin
+    };
+
+    // Primeira passagem com módulo de 1px só para medir a largura total do símbolo.
+    const measureSvg = document.createElementNS(SVG_NS, "svg");
+    JsBarcode(measureSvg, check.normalizedValue, { ...baseOptions, width: 1 });
+    const measuredWidth = parseViewBoxWidth(measureSvg);
+    const moduleCount = Math.max(1, measuredWidth - margin * 2);
+    const fittedBarWidth = Math.min(4, Math.max(0.6, (targetWidthPx - margin * 2) / moduleCount));
+
+    const svgEl = document.createElementNS(SVG_NS, "svg");
+    JsBarcode(svgEl, check.normalizedValue, { ...baseOptions, width: fittedBarWidth });
+    // Dimensões físicas reais (mm): respeita widthMm/heightMm no canvas e na impressão direta.
+    svgEl.setAttribute("width", `${widthMm}mm`);
+    svgEl.setAttribute("height", `${heightMm}mm`);
     svgEl.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svgEl.setAttribute("data-bar-width-px", fittedBarWidth.toFixed(3));
     return { svg: svgEl.outerHTML, valid: true };
   } catch (err) {
     return {
@@ -97,6 +133,7 @@ export function renderBarcodeSvgString(params: {
 }
 
 const qrCache = new Map<string, string>();
+const QR_CACHE_LIMIT = 200;
 
 export async function renderQrSvgString(
   value: string,
@@ -104,17 +141,21 @@ export async function renderQrSvgString(
   backgroundColor = "#ffffff"
 ): Promise<string> {
   const clean = String(value || "").trim() || "SMKON";
-  const key = `${clean}|${color}|${backgroundColor}`;
+  const dark = safeSvgColor(color, "#111111");
+  const lightRaw = safeSvgColor(backgroundColor, "#ffffff");
+  const light = lightRaw === "transparent" ? "#ffffff00" : lightRaw;
+  const key = `${clean}|${dark}|${light}`;
   const cached = qrCache.get(key);
   if (cached) return cached;
   const svg = await QRCode.toString(clean, {
     type: "svg",
     margin: 0,
-    color: {
-      dark: color || "#111111",
-      light: backgroundColor && backgroundColor !== "transparent" ? backgroundColor : "#ffffff00"
-    }
+    color: { dark, light }
   });
+  if (qrCache.size >= QR_CACHE_LIMIT) {
+    const oldest = qrCache.keys().next().value;
+    if (oldest !== undefined) qrCache.delete(oldest);
+  }
   qrCache.set(key, svg);
   return svg;
 }

@@ -8,7 +8,153 @@ type OperatorRef = { id: string; name: string; role: string };
 const toCents = (v: number) => Math.round(Number(v || 0) * 100);
 const fromCents = (c: number) => Math.round(c) / 100;
 
+/** Data local no formato YYYY-MM-DD (evita virada de dia por UTC em fusos como UTC-3). */
+function localDateIso(offsetDays = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+type StoredServiceItem = { productId?: string; name: string; quantity: number; unitPrice: number };
+
+function parseStoredServiceItems(json: string | null | undefined): StoredServiceItem[] {
+  try {
+    const parsed = JSON.parse(json || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((it) => it && typeof it === "object")
+      .map((it: any) => ({
+        productId: typeof it.productId === "string" ? it.productId : undefined,
+        name: String(it.name || "Item").trim(),
+        quantity: Math.max(0, Number(it.quantity) || 0),
+        unitPrice: Math.max(0, Number(it.unitPrice) || 0)
+      }))
+      .filter((it) => it.name && it.quantity > 0);
+  } catch {
+    return [];
+  }
+}
+
+function extractNfeAccessKey(xml: string): string {
+  const infMatch = /<(?:[\w.-]+:)?infNFe\b[^>]*\bId\s*=\s*["']([^"']+)["']/i.exec(xml);
+  if (infMatch) {
+    const digits = infMatch[1].replace(/\D/g, "");
+    if (digits.length === 44) return digits;
+  }
+  const chMatch = /<(?:[\w.-]+:)?chNFe\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?chNFe>/i.exec(xml);
+  if (chMatch) {
+    const digits = chMatch[1].replace(/\D/g, "");
+    if (digits.length === 44) return digits;
+  }
+  return "";
+}
+
+function firstXmlTagText(block: string, tag: string): string {
+  const re = new RegExp(`<(?:[\\w.-]+:)?${tag}\\b[^>]*>([\\s\\S]*?)<\\/(?:[\\w.-]+:)?${tag}>`, "i");
+  const match = re.exec(block);
+  return match ? match[1].trim() : "";
+}
+
+function extractNfeInstallments(xml: string, fallbackDate: string, total: number) {
+  const found: Array<{ number: number; dueDate: string; amount: number }> = [];
+  const dupRe = /<(?:[\w.-]+:)?dup\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?dup>/gi;
+  let match: RegExpExecArray | null;
+  let index = 0;
+  while ((match = dupRe.exec(xml))) {
+    index++;
+    const block = match[1] || "";
+    const rawNumber = parseInt(firstXmlTagText(block, "nDup").replace(/\D/g, ""), 10);
+    const rawDue = firstXmlTagText(block, "dVenc");
+    const rawAmount = firstXmlTagText(block, "vDup").replace(",", ".");
+    const amount = Math.round((Number(rawAmount) || 0) * 100) / 100;
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    found.push({
+      number: Number.isFinite(rawNumber) && rawNumber > 0 ? rawNumber : index,
+      dueDate: /^\d{4}-\d{2}-\d{2}/.test(rawDue) ? rawDue.slice(0, 10) : fallbackDate,
+      amount
+    });
+  }
+  if (!found.length) {
+    return [{ number: 1, dueDate: fallbackDate, amount: Math.max(0, Math.round(total * 100) / 100) }];
+  }
+  const used = new Set<number>();
+  return found.map((inst, idx) => {
+    let number = inst.number;
+    if (!Number.isInteger(number) || number <= 0 || used.has(number)) {
+      number = idx + 1;
+      while (used.has(number)) number++;
+    }
+    used.add(number);
+    return { ...inst, number };
+  });
+}
+
+function detectCsvSeparator(text: string): string {
+  let inQuotes = false;
+  let semicolons = 0;
+  let commas = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (inQuotes && text[i + 1] === '"') { i++; continue; }
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
+    if (ch === "\n" || ch === "\r") {
+      if (semicolons > 0 || commas > 0) break;
+      continue;
+    }
+    if (ch === ";") semicolons++;
+    else if (ch === ",") commas++;
+  }
+  return semicolons > 0 && semicolons >= commas ? ";" : ",";
+}
+
+function parseCsvRows(text: string, sep: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === sep) {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell);
+      cell = "";
+      if (row.some((c) => c.trim() !== "")) rows.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    if (row.some((c) => c.trim() !== "")) rows.push(row);
+  }
+  return rows;
+}
+
 export function createUniversalService(db: Database.Database) {
+  // Coluna aditiva para bloquear reimportação da mesma NF-e (chave de acesso ou CNPJ/série/número).
+  const purchaseColumns = db.prepare("PRAGMA table_info(purchases)").all() as Array<{ name: string }>;
+  if (purchaseColumns.length && !purchaseColumns.some((c) => c.name === "nfe_access_key")) {
+    db.exec("ALTER TABLE purchases ADD COLUMN nfe_access_key TEXT");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_purchases_nfe_access_key ON purchases(nfe_access_key)");
+
   function audit(entityType: string, entityId: string, action: string, details: unknown) {
     db.prepare("INSERT INTO audit_logs (id, entity_type, entity_id, action, details) VALUES (?, ?, ?, ?, ?)")
       .run(randomUUID(), entityType, entityId, action, JSON.stringify(details));
@@ -78,9 +224,7 @@ export function createUniversalService(db: Database.Database) {
 
     // 3. Alertas de Validade / Lote
     listExpiringProducts(withinDays = 30) {
-      const limitDate = new Date();
-      limitDate.setDate(limitDate.getDate() + Math.max(1, withinDays));
-      const iso = limitDate.toISOString().slice(0, 10);
+      const iso = localDateIso(Math.max(1, withinDays));
       return db.prepare(`
         SELECT id, name, sku, category, stock, lot_number, expiration_date, price
         FROM products
@@ -91,7 +235,10 @@ export function createUniversalService(db: Database.Database) {
 
     // 4. Contas a Receber / Fiado / Crediário
     listReceivables(status?: string) {
-      const where = status && status !== "all" ? "WHERE r.status = ?" : "";
+      const filtered = Boolean(status && status !== "all");
+      const where = filtered ? "WHERE r.status = ?" : "";
+      // Carteira completa (sem filtro) não pode ser truncada: os KPIs somam todos os títulos.
+      const limit = filtered ? "LIMIT 400" : "";
       const stmt = db.prepare(`
         SELECT r.*,
           ROUND(MAX(0, r.total_amount - r.paid_amount), 2) AS balance,
@@ -100,9 +247,9 @@ export function createUniversalService(db: Database.Database) {
         LEFT JOIN customers c ON c.id = r.customer_id
         ${where}
         ORDER BY CASE r.status WHEN 'open' THEN 1 WHEN 'partial' THEN 2 ELSE 3 END, r.due_date ASC
-        LIMIT 400
+        ${limit}
       `);
-      return status && status !== "all" ? stmt.all(status) : stmt.all();
+      return filtered ? stmt.all(status) : stmt.all();
     },
 
     createReceivable(input: {
@@ -128,7 +275,7 @@ export function createUniversalService(db: Database.Database) {
       }
 
       const id = randomUUID();
-      const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(input.dueDate) ? input.dueDate : new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10);
+      const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(input.dueDate) ? input.dueDate : localDateIso(30);
       db.prepare(`
         INSERT INTO customer_receivables (id, customer_id, customer_name, sale_id, sale_number, description, due_date, total_amount, paid_amount, status, operator_id, operator_name)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?)
@@ -150,7 +297,7 @@ export function createUniversalService(db: Database.Database) {
         const newPaidCents = Math.min(toCents(rec.total_amount), toCents(rec.paid_amount) + amountCents);
         const newBalanceCents = Math.max(0, toCents(rec.total_amount) - newPaidCents);
         const newStatus = newBalanceCents === 0 ? "paid" : "partial";
-        const payDate = input.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate) ? input.paymentDate : new Date().toISOString().slice(0, 10);
+        const payDate = input.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate) ? input.paymentDate : localDateIso();
 
         db.prepare("INSERT INTO receivable_payments (id, receivable_id, amount, method, payment_date, notes, operator_id, operator_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
           .run(randomUUID(), rec.id, fromCents(amountCents), input.method || "PIX", payDate, input.notes?.trim().slice(0, 180) || null, operator?.id || null, operator?.name || null);
@@ -190,7 +337,7 @@ export function createUniversalService(db: Database.Database) {
       const totalCents = Math.max(0, subtotalCents - discCents);
       const validUntil = input.validUntil && /^\d{4}-\d{2}-\d{2}$/.test(input.validUntil)
         ? input.validUntil
-        : new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10);
+        : localDateIso(7);
 
       if (input.id) {
         db.prepare(`
@@ -294,11 +441,11 @@ export function createUniversalService(db: Database.Database) {
     saveServiceOrder(input: {
       id?: string;
       customerId?: string;
-      customerName: string;
+      customerName?: string;
       customerPhone?: string;
-      deviceLabel: string;
+      deviceLabel?: string;
       serialImei?: string;
-      reportedIssue: string;
+      reportedIssue?: string;
       technicalNotes?: string;
       items?: Array<{ productId?: string; name: string; quantity: number; unitPrice: number }>;
       laborAmount?: number;
@@ -307,29 +454,67 @@ export function createUniversalService(db: Database.Database) {
       status?: "open" | "in_progress" | "waiting_parts" | "ready" | "delivered" | "cancelled";
       technicianName?: string;
     }, operator?: OperatorRef) {
-      if (!input.customerName?.trim() || !input.deviceLabel?.trim() || !input.reportedIssue?.trim()) {
+      const existing = input.id
+        ? db.prepare("SELECT * FROM service_orders WHERE id=?").get(input.id) as any
+        : null;
+      if (input.id && !existing) throw new Error("Ordem de serviço não encontrada.");
+
+      const customerName = String(input.customerName ?? existing?.customer_name ?? "").trim();
+      const deviceLabel = String(input.deviceLabel ?? existing?.device_label ?? "").trim();
+      const reportedIssue = String(input.reportedIssue ?? existing?.reported_issue ?? "").trim();
+      if (!customerName || !deviceLabel || !reportedIssue) {
         throw new Error("Informe cliente, equipamento/serviço e defeito/solicitação.");
       }
-      const items = Array.isArray(input.items) ? input.items : [];
+
+      // Atualizações parciais (ex.: conclusão após faturar no PDV) preservam itens/valores existentes.
+      const items: StoredServiceItem[] = Array.isArray(input.items)
+        ? input.items
+            .filter((it) => it && String(it.name || "").trim() && Number(it.quantity) > 0)
+            .map((it) => ({
+              productId: typeof it.productId === "string" && it.productId ? it.productId : undefined,
+              name: String(it.name).trim(),
+              quantity: Number(it.quantity),
+              unitPrice: Math.max(0, Number(it.unitPrice) || 0)
+            }))
+        : existing
+          ? parseStoredServiceItems(existing.items_json)
+          : [];
+
       const partsCents = items.reduce((s, it) => s + Math.round(toCents(it.unitPrice) * Number(it.quantity || 1)), 0);
-      const laborCents = Math.max(0, toCents(input.laborAmount || 0));
-      const discCents = Math.min(partsCents + laborCents, Math.max(0, toCents(input.discountAmount || 0)));
+      const laborCents = Math.max(0, toCents(input.laborAmount !== undefined ? input.laborAmount : existing?.labor_amount || 0));
+      const discInput = input.discountAmount !== undefined ? input.discountAmount : existing?.discount_amount || 0;
+      const discCents = Math.min(partsCents + laborCents, Math.max(0, toCents(discInput)));
       const totalCents = Math.max(0, partsCents + laborCents - discCents);
 
-      if (input.id) {
+      const customerId = input.customerId !== undefined ? input.customerId || null : existing?.customer_id || null;
+      const customerPhone = input.customerPhone !== undefined ? input.customerPhone?.trim() || null : existing?.customer_phone || null;
+      const serialImei = input.serialImei !== undefined ? input.serialImei?.trim() || null : existing?.serial_imei || null;
+      const technicalNotes = input.technicalNotes !== undefined ? input.technicalNotes?.trim() || null : existing?.technical_notes || null;
+      const warrantyDays = Math.max(0, Number(input.warrantyDays !== undefined ? input.warrantyDays : existing?.warranty_days ?? 90) || 0);
+      const status = input.status || existing?.status || "open";
+      const technicianName = input.technicianName !== undefined
+        ? input.technicianName?.trim() || operator?.name || null
+        : existing?.technician_name || operator?.name || null;
+
+      if (existing) {
         db.prepare(`
           UPDATE service_orders
           SET customer_id=?, customer_name=?, customer_phone=?, device_label=?, serial_imei=?, reported_issue=?, technical_notes=?,
               items_json=?, labor_amount=?, parts_amount=?, discount_amount=?, total_amount=?, warranty_days=?, status=?, technician_name=?, updated_at=CURRENT_TIMESTAMP
           WHERE id=?
         `).run(
-          input.customerId || null, input.customerName.trim(), input.customerPhone?.trim() || null,
-          input.deviceLabel.trim(), input.serialImei?.trim() || null, input.reportedIssue.trim(),
-          input.technicalNotes?.trim() || null, JSON.stringify(items), fromCents(laborCents),
+          customerId, customerName, customerPhone, deviceLabel, serialImei, reportedIssue,
+          technicalNotes, JSON.stringify(items), fromCents(laborCents),
           fromCents(partsCents), fromCents(discCents), fromCents(totalCents),
-          Math.max(0, Number(input.warrantyDays ?? 90)), input.status || "open",
-          input.technicianName?.trim() || operator?.name || null, input.id
+          warrantyDays, status, technicianName, input.id
         );
+        if (input.status && input.status !== existing.status) {
+          audit("service_order", input.id!, "os.status_changed", {
+            from: existing.status,
+            to: status,
+            operator: operator?.name || null
+          });
+        }
         return db.prepare("SELECT * FROM service_orders WHERE id=?").get(input.id);
       }
 
@@ -341,14 +526,13 @@ export function createUniversalService(db: Database.Database) {
           items_json, labor_amount, parts_amount, discount_amount, total_amount, warranty_days, status, technician_name
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        id, number, input.customerId || null, input.customerName.trim(), input.customerPhone?.trim() || null,
-        input.deviceLabel.trim(), input.serialImei?.trim() || null, input.reportedIssue.trim(),
-        input.technicalNotes?.trim() || null, JSON.stringify(items), fromCents(laborCents),
+        id, number, customerId, customerName, customerPhone,
+        deviceLabel, serialImei, reportedIssue,
+        technicalNotes, JSON.stringify(items), fromCents(laborCents),
         fromCents(partsCents), fromCents(discCents), fromCents(totalCents),
-        Math.max(0, Number(input.warrantyDays ?? 90)), input.status || "open",
-        input.technicianName?.trim() || operator?.name || null
+        warrantyDays, status, technicianName
       );
-      audit("service_order", id, "os.created", { number, device: input.deviceLabel.trim(), total: fromCents(totalCents), operator: operator?.name });
+      audit("service_order", id, "os.created", { number, device: deviceLabel, total: fromCents(totalCents), operator: operator?.name });
       return db.prepare("SELECT * FROM service_orders WHERE id=?").get(id);
     },
 
@@ -360,14 +544,25 @@ export function createUniversalService(db: Database.Database) {
       return db.prepare("SELECT * FROM operating_expenses ORDER BY expense_date DESC LIMIT 200").all();
     },
 
-    saveExpense(input: { category: string; description: string; amount: number; expenseDate: string; paymentMethod?: string }, operator?: OperatorRef) {
+    saveExpense(input: { id?: string; category: string; description: string; amount: number; expenseDate: string; paymentMethod?: string }, operator?: OperatorRef) {
       const amountCents = toCents(input.amount);
       if (amountCents <= 0 || !input.description?.trim()) throw new Error("Informe descrição e valor maior que zero.");
+      const dt = /^\d{4}-\d{2}-\d{2}$/.test(input.expenseDate) ? input.expenseDate : localDateIso();
+      const category = input.category?.trim() || "Geral";
+      const description = input.description.trim().slice(0, 180);
+      const paymentMethod = input.paymentMethod || "PIX";
+      if (input.id) {
+        const existing = db.prepare("SELECT id FROM operating_expenses WHERE id=?").get(input.id);
+        if (!existing) throw new Error("Despesa não encontrada para edição.");
+        db.prepare("UPDATE operating_expenses SET category=?, description=?, amount=?, expense_date=?, payment_method=? WHERE id=?")
+          .run(category, description, fromCents(amountCents), dt, paymentMethod, input.id);
+        audit("expense", input.id, "expense.updated", { category, amount: fromCents(amountCents), operator: operator?.name });
+        return db.prepare("SELECT * FROM operating_expenses WHERE id=?").get(input.id);
+      }
       const id = randomUUID();
-      const dt = /^\d{4}-\d{2}-\d{2}$/.test(input.expenseDate) ? input.expenseDate : new Date().toISOString().slice(0, 10);
       db.prepare("INSERT INTO operating_expenses (id, category, description, amount, expense_date, payment_method, operator_name) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(id, input.category?.trim() || "Geral", input.description.trim().slice(0, 180), fromCents(amountCents), dt, input.paymentMethod || "PIX", operator?.name || null);
-      audit("expense", id, "expense.created", { category: input.category, amount: fromCents(amountCents), operator: operator?.name });
+        .run(id, category, description, fromCents(amountCents), dt, paymentMethod, operator?.name || null);
+      audit("expense", id, "expense.created", { category, amount: fromCents(amountCents), operator: operator?.name });
       return db.prepare("SELECT * FROM operating_expenses WHERE id=?").get(id);
     },
 
@@ -439,13 +634,25 @@ export function createUniversalService(db: Database.Database) {
         GROUP BY category ORDER BY total DESC
       `).all(fromDate, toDate) as Array<{ category: string; total: number }>;
 
+      let commissionsCents = 0;
+      const hasCommissionTable = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='commission_entries'").get();
+      if (hasCommissionTable) {
+        const commRow = db.prepare(`
+          SELECT COALESCE(SUM(ce.commission_amount), 0) AS total_commissions
+          FROM commission_entries ce
+          JOIN sales s ON s.id = ce.sale_id
+          WHERE ce.status IN ('earned','paid') AND date(s.created_at, 'localtime') BETWEEN ? AND ?
+        `).get(fromDate, toDate) as { total_commissions: number };
+        commissionsCents = toCents(commRow.total_commissions);
+      }
+
       const grossRevenueCents = toCents(salesRow.gross_revenue);
       const discountsCents = toCents(salesRow.discounts);
       const netRevenueCents = toCents(salesRow.net_revenue);
       const cmvCents = toCents(cmvRow.cmv);
       const grossProfitCents = netRevenueCents - cmvCents;
       const operatingExpensesCents = toCents(expRow.total_expenses);
-      const netProfitCents = grossProfitCents - cardFeesCents - operatingExpensesCents;
+      const netProfitCents = grossProfitCents - cardFeesCents - operatingExpensesCents - commissionsCents;
       const netMarginPct = netRevenueCents > 0 ? Math.round((netProfitCents / netRevenueCents) * 10000) / 100 : 0;
 
       return {
@@ -459,6 +666,7 @@ export function createUniversalService(db: Database.Database) {
         grossProfit: fromCents(grossProfitCents),
         cardFees: fromCents(cardFeesCents),
         operatingExpenses: fromCents(operatingExpensesCents),
+        commissions: fromCents(commissionsCents),
         netProfit: fromCents(netProfitCents),
         netMarginPct,
         expensesByCategory: expByCategory
@@ -467,25 +675,28 @@ export function createUniversalService(db: Database.Database) {
 
     // 9. Importação CSV em massa de produtos
     importProductsCsv(csvText: string, operator?: OperatorRef) {
-      const lines = String(csvText || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      if (lines.length < 2) throw new Error("CSV deve conter cabeçalho e ao menos 1 produto.");
-      const sep = lines[0].includes(";") ? ";" : ",";
-      const headers = lines[0].split(sep).map((h) => h.replace(/^"|"$/g, "").trim().toLowerCase());
+      const text = String(csvText || "").replace(/^\uFEFF/, "");
+      if (text.length > 15 * 1024 * 1024) throw new Error("Arquivo CSV excede o limite de 15 MB.");
+      const sep = detectCsvSeparator(text);
+      const rows = parseCsvRows(text, sep);
+      if (rows.length < 2) throw new Error("CSV deve conter cabeçalho e ao menos 1 produto.");
+      if (rows.length > 50001) throw new Error("CSV excede o limite de 50.000 linhas de produtos.");
+      const headers = rows[0].map((h) => h.trim().replace(/^"|"$/g, "").toLowerCase());
       const col = (row: string[], keys: string[]) => {
         const idx = headers.findIndex((h) => keys.includes(h));
-        return idx >= 0 ? (row[idx] || "").replace(/^"|"$/g, "").trim() : "";
+        return idx >= 0 ? (row[idx] || "").trim() : "";
       };
 
       let imported = 0;
       let updated = 0;
       const tx = db.transaction(() => {
-        for (let i = 1; i < lines.length; i++) {
-          const row = lines[i].split(sep);
-          const name = col(row, ["nome", "name", "produto", "descricao"]);
-          const sku = col(row, ["sku", "codigo", "code"]) || `CSV-${Date.now()}-${i}`;
+        for (let i = 1; i < rows.length; i++) {
+          const row = rows[i];
+          const name = col(row, ["nome", "name", "produto", "descricao"]).slice(0, 180);
+          const sku = col(row, ["sku", "codigo", "code"]).slice(0, 80) || `CSV-${Date.now()}-${i}`;
           if (!name) continue;
-          const barcode = col(row, ["barcode", "ean", "gtin", "codigo_barras"]) || null;
-          const category = col(row, ["categoria", "category"]) || "Geral";
+          const barcode = col(row, ["barcode", "ean", "gtin", "codigo_barras"]).slice(0, 64) || null;
+          const category = col(row, ["categoria", "category"]).slice(0, 80) || "Geral";
           const price = Math.max(0, Number(col(row, ["preco", "price", "valor"]).replace(",", ".")) || 0);
           const cost = Math.max(0, Number(col(row, ["custo", "cost"]).replace(",", ".")) || 0);
           const stock = Math.max(0, Number(col(row, ["estoque", "stock", "saldo", "qtd"]).replace(",", ".")) || 0);
@@ -512,10 +723,30 @@ export function createUniversalService(db: Database.Database) {
 
     // 10. Importação de XML de NF-e de compra (fornecedor + produtos + estoque)
     importNfeXmlPurchase(xmlContent: string, defaultMarkupPct = 50, operator?: OperatorRef) {
-      const parsed = parseNfeXml(xmlContent);
-      const markupFactor = 1 + Math.max(0, Number(defaultMarkupPct) || 50) / 100;
+      const xml = String(xmlContent || "");
+      if (xml.length > 15 * 1024 * 1024) throw new Error("Arquivo XML excede o limite de 15 MB.");
+      const parsed = parseNfeXml(xml);
+      const rawMarkup = Number(defaultMarkupPct);
+      // Markup 0% é válido e deve ser respeitado (não cair no padrão 50%).
+      const markupPct = defaultMarkupPct === undefined || defaultMarkupPct === null || !Number.isFinite(rawMarkup)
+        ? 50
+        : Math.max(0, rawMarkup);
+      const markupFactor = 1 + markupPct / 100;
+      const accessKey = extractNfeAccessKey(xml);
+      const invoiceKey = accessKey || `SEM-CHAVE:${parsed.supplier.cnpj || "sem-cnpj"}:${parsed.serie}:${parsed.number}`;
+      const installments = extractNfeInstallments(xml, parsed.issueDate, parsed.total);
+
+      const existingImport = db.prepare("SELECT id, number FROM purchases WHERE nfe_access_key=?").get(invoiceKey) as { id: string; number: number } | undefined;
+      if (existingImport) {
+        throw new Error(`NF-e já importada (compra #${existingImport.number}${accessKey ? ` · chave ${accessKey.slice(0, 8)}...` : ` · nº ${parsed.number}`}).`);
+      }
 
       const tx = db.transaction(() => {
+        const duplicate = db.prepare("SELECT id, number FROM purchases WHERE nfe_access_key=?").get(invoiceKey) as { id: string; number: number } | undefined;
+        if (duplicate) {
+          throw new Error(`NF-e já importada (compra #${duplicate.number}${accessKey ? ` · chave ${accessKey.slice(0, 8)}...` : ` · nº ${parsed.number}`}).`);
+        }
+
         // Localiza ou cria fornecedor pelo CNPJ/nome
         let supplier = (parsed.supplier.cnpj
           ? db.prepare("SELECT id, name FROM suppliers WHERE document=?").get(parsed.supplier.cnpj)
@@ -533,14 +764,20 @@ export function createUniversalService(db: Database.Database) {
         const purchaseNumber = (db.prepare("SELECT COALESCE(MAX(number), 0) + 1 AS n FROM purchases").get() as { n: number }).n;
         const purchaseId = randomUUID();
 
-        db.prepare("INSERT INTO purchases (id, number, supplier_id, supplier_name, total, operator_id, operator_name) VALUES (?, ?, ?, ?, ?, ?, ?)")
-          .run(purchaseId, purchaseNumber, supplier.id, supplier.name, parsed.total, operator?.id || null, operator?.name || null);
+        db.prepare("INSERT INTO purchases (id, number, supplier_id, supplier_name, total, operator_id, operator_name, nfe_access_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(purchaseId, purchaseNumber, supplier.id, supplier.name, parsed.total, operator?.id || null, operator?.name || null, invoiceKey);
 
         const payableId = randomUUID();
+        const firstDue = installments[0]?.dueDate || parsed.issueDate;
         db.prepare("INSERT INTO purchase_payables (id, purchase_id, due_date, total_amount, paid_amount, status) VALUES (?, ?, ?, ?, 0, 'open')")
-          .run(payableId, purchaseId, parsed.issueDate, parsed.total);
-        db.prepare("INSERT INTO payable_installments (id, payable_id, installment_number, due_date, total_amount, paid_amount, status) VALUES (?, ?, 1, ?, ?, 0, 'open')")
-          .run(randomUUID(), payableId, parsed.issueDate, parsed.total);
+          .run(payableId, purchaseId, firstDue, parsed.total);
+        const insertInstallment = db.prepare(`
+          INSERT INTO payable_installments (id, payable_id, installment_number, due_date, total_amount, paid_amount, status)
+          VALUES (?, ?, ?, ?, ?, 0, 'open')
+        `);
+        for (const inst of installments) {
+          insertInstallment.run(randomUUID(), payableId, inst.number, inst.dueDate, inst.amount);
+        }
 
         for (const item of parsed.items) {
           let prod = (item.ean
@@ -574,6 +811,9 @@ export function createUniversalService(db: Database.Database) {
 
         audit("purchase", purchaseId, "purchase.nfe_xml_imported", {
           nfeNumber: parsed.number,
+          accessKey: accessKey || null,
+          markupPct,
+          installments: installments.length,
           supplier: supplier.name,
           total: parsed.total,
           createdProducts,
@@ -588,6 +828,7 @@ export function createUniversalService(db: Database.Database) {
           supplierName: supplier.name,
           total: parsed.total,
           itemsCount: parsed.items.length,
+          installmentsCount: installments.length,
           createdProducts,
           updatedProducts
         };

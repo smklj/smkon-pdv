@@ -201,6 +201,20 @@ export interface LabelAutomationRuleRecord {
   category_rules_json: string;
 }
 
+export interface LabelCalibrationRecord {
+  id: string;
+  printer_profile_id: string;
+  paper_profile_id: string | null;
+  offset_x_mm: number;
+  offset_y_mm: number;
+  scale_x: number;
+  scale_y: number;
+  darkness: number;
+  notes: string | null;
+  updated_by: string | null;
+  updated_at: string;
+}
+
 export interface LabelPrintJobRecord {
   id: string;
   template_id: string | null;
@@ -232,6 +246,6 @@ export interface LabelVariableContext {
     variant_id?: string;
   };
   seq?: number;
-  userRole?: "admin" | "operator";
+  userRole?: "admin" | "manager" | "operator";
   customFields?: Record<string, string>;
 }

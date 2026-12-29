@@ -1,5 +1,8 @@
 import { BrowserWindow, dialog } from "electron";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 export interface PrintHtmlPayload {
   html: string;
@@ -10,27 +13,44 @@ export interface PrintHtmlPayload {
   copies?: number;
 }
 
+function escHtml(v: unknown): string {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+}
+
+function writeTempHtml(html: string): string {
+  const tmpFile = path.join(os.tmpdir(), `smkon-label-${crypto.randomUUID()}.html`);
+  fs.writeFileSync(tmpFile, html, "utf8");
+  return tmpFile;
+}
+
 export async function printLabelHtml(payload: PrintHtmlPayload): Promise<{
   success: boolean;
   usedSystemDialog: boolean;
   error?: string;
 }> {
+  const tmpFile = writeTempHtml(payload.html);
   const win = new BrowserWindow({
     show: false,
     webPreferences: {
       sandbox: true,
-      contextIsolation: true
+      contextIsolation: true,
+      nodeIntegration: false,
+      javascript: false
     }
   });
   try {
-    await win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(payload.html));
-    // Give SVG/fonts a brief tick to finish layout
-    await new Promise((r) => setTimeout(r, 120));
+    // Load from temp file instead of data:text/html to bypass Chromium's ~2 MB URL limit on large batches
+    await win.loadFile(tmpFile);
+    await new Promise((r) => setTimeout(r, 140));
+
+    const widthMicrons = Math.max(10_000, Math.round((Number(payload.pageWidthMm) || 40) * 1000));
+    const heightMicrons = Math.max(10_000, Math.round((Number(payload.pageHeightMm) || 25) * 1000));
 
     const printOptions: Electron.WebContentsPrintOptions = {
       silent: Boolean(payload.silent && payload.printerName),
       printBackground: true,
       margins: { marginType: "none" },
+      pageSize: { width: widthMicrons, height: heightMicrons },
       copies: Math.max(1, Math.round(payload.copies || 1))
     };
     if (payload.printerName) {
@@ -49,11 +69,11 @@ export async function printLabelHtml(payload: PrintHtmlPayload): Promise<{
       return { success: true, usedSystemDialog: !printOptions.silent };
     }
     if (printOptions.silent) {
-      // Fallback to system dialog if silent print fails
       const fallback = await runPrint({
         silent: false,
         printBackground: true,
         margins: { marginType: "none" },
+        pageSize: { width: widthMicrons, height: heightMicrons },
         copies: printOptions.copies
       });
       if (fallback.ok) {
@@ -64,6 +84,7 @@ export async function printLabelHtml(payload: PrintHtmlPayload): Promise<{
     return { success: false, usedSystemDialog: true, error: first.reason || "Impressão cancelada ou falhou." };
   } finally {
     if (!win.isDestroyed()) win.close();
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
   }
 }
 
@@ -71,24 +92,32 @@ export async function exportLabelPdf(
   parentWindow: BrowserWindow | null,
   payload: { html: string; pageWidthMm: number; pageHeightMm: number; defaultFilename?: string }
 ): Promise<{ canceled: boolean; filePath?: string }> {
-  const result = await dialog.showSaveDialog(parentWindow!, {
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const safeDefault = path.basename(
+    String(payload.defaultFilename || `etiquetas-smkon-${today}.pdf`).replace(/[<>:"/\\|?*]/g, "_")
+  );
+  const dialogOptions: Electron.SaveDialogOptions = {
     title: "Exportar Etiquetas em PDF",
-    defaultPath: payload.defaultFilename || `etiquetas-smkon-${new Date().toISOString().slice(0, 10)}.pdf`,
+    defaultPath: safeDefault,
     filters: [{ name: "Documento PDF", extensions: ["pdf"] }]
-  });
+  };
+  const result = parentWindow
+    ? await dialog.showSaveDialog(parentWindow, dialogOptions)
+    : await dialog.showSaveDialog(dialogOptions);
   if (result.canceled || !result.filePath) return { canceled: true };
 
+  const tmpFile = writeTempHtml(payload.html);
   const win = new BrowserWindow({
     show: false,
-    webPreferences: { sandbox: true, contextIsolation: true }
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false }
   });
   try {
-    await win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(payload.html));
+    await win.loadFile(tmpFile);
     await new Promise((r) => setTimeout(r, 150));
 
-    // Electron printToPDF pageSize expects inches
-    const widthInches = Math.max(0.5, payload.pageWidthMm / 25.4);
-    const heightInches = Math.max(0.5, payload.pageHeightMm / 25.4);
+    const widthInches = Math.max(0.5, (Number(payload.pageWidthMm) || 40) / 25.4);
+    const heightInches = Math.max(0.5, (Number(payload.pageHeightMm) || 25) / 25.4);
 
     const pdfBuffer = await win.webContents.printToPDF({
       printBackground: true,
@@ -100,7 +129,74 @@ export async function exportLabelPdf(
     return { canceled: false, filePath: result.filePath };
   } finally {
     if (!win.isDestroyed()) win.close();
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
   }
+}
+
+/**
+ * Native ZPL II generator for Zebra / Elgin L42 / Argox / Honeywell thermal label printers (203 DPI = 8 dots/mm).
+ */
+export function buildZplLabelBuffer(params: {
+  widthMm: number;
+  heightMm: number;
+  dpi?: 203 | 300;
+  storeName: string;
+  productName: string;
+  priceText: string;
+  barcode: string;
+  sku: string;
+  copies?: number;
+}): Buffer {
+  const dpmm = params.dpi === 300 ? 12 : 8;
+  const pw = Math.round((params.widthMm || 40) * dpmm);
+  const ll = Math.round((params.heightMm || 25) * dpmm);
+  const clean = (s: string) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\^~]/g, " ");
+  const copies = Math.max(1, Math.min(500, Math.round(params.copies || 1)));
+  const bc = clean(params.barcode || params.sku).slice(0, 24);
+  const zpl = [
+    "^XA",
+    `^PW${pw}`,
+    `^LL${ll}`,
+    "^LH0,0",
+    `^FO16,12^A0N,18,18^FD${clean(params.storeName).slice(0, 26)}^FS`,
+    `^FO16,34^A0N,20,20^FD${clean(params.productName).slice(0, 28)}^FS`,
+    `^FO16,60^A0N,28,28^FD${clean(params.priceText)}^FS`,
+    `^FO16,96^BY2,2,48^BCN,48,Y,N,N^FD${bc}^FS`,
+    `^PQ${copies}`,
+    "^XZ"
+  ].join("\n") + "\n";
+  return Buffer.from(zpl, "ascii");
+}
+
+/**
+ * Native TSPL/TSPL2 generator for TSC / Elgin / Tomate / Knup / Xprinter thermal label printers.
+ */
+export function buildTsplLabelBuffer(params: {
+  widthMm: number;
+  heightMm: number;
+  gapMm?: number;
+  storeName: string;
+  productName: string;
+  priceText: string;
+  barcode: string;
+  sku: string;
+  copies?: number;
+}): Buffer {
+  const clean = (s: string) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/"/g, "'");
+  const copies = Math.max(1, Math.min(500, Math.round(params.copies || 1)));
+  const bc = clean(params.barcode || params.sku).slice(0, 24);
+  const tspl = [
+    `SIZE ${params.widthMm || 40} mm, ${params.heightMm || 25} mm`,
+    `GAP ${params.gapMm ?? 2} mm, 0 mm`,
+    "DIRECTION 1",
+    "CLS",
+    `TEXT 16,12,"2",0,1,1,"${clean(params.storeName).slice(0, 24)}"`,
+    `TEXT 16,34,"2",0,1,1,"${clean(params.productName).slice(0, 26)}"`,
+    `TEXT 16,60,"3",0,1,1,"${clean(params.priceText)}"`,
+    `BARCODE 16,96,"128",48,1,0,2,2,"${bc}"`,
+    `PRINT ${copies},1`
+  ].join("\r\n") + "\r\n";
+  return Buffer.from(tspl, "ascii");
 }
 
 export function buildCalibrationTestHtml(params: {
@@ -113,7 +209,14 @@ export function buildCalibrationTestHtml(params: {
   scalePercent: number;
   printerName?: string;
 }) {
-  const { pageWidthMm, pageHeightMm, labelWidthMm, labelHeightMm, offsetXMm, offsetYMm, scalePercent, printerName } = params;
+  const pageWidthMm = Number(params.pageWidthMm) || 40;
+  const pageHeightMm = Number(params.pageHeightMm) || 25;
+  const labelWidthMm = Number(params.labelWidthMm) || 40;
+  const labelHeightMm = Number(params.labelHeightMm) || 25;
+  const offsetXMm = Number(params.offsetXMm) || 0;
+  const offsetYMm = Number(params.offsetYMm) || 0;
+  const scalePercent = Number(params.scalePercent) || 100;
+  const safePrinter = escHtml(params.printerName || "Padrão do sistema");
   return `<!doctype html><html><head><meta charset="utf-8"><style>
     @page { size: ${pageWidthMm}mm ${pageHeightMm}mm; margin: 0; }
     * { box-sizing: border-box; }
@@ -122,7 +225,7 @@ export function buildCalibrationTestHtml(params: {
       position: relative;
       width: ${pageWidthMm}mm;
       height: ${pageHeightMm}mm;
-      transform: translate(${offsetXMm}mm, ${offsetYMm}mm) scale(${(scalePercent || 100) / 100});
+      transform: translate(${offsetXMm}mm, ${offsetYMm}mm) scale(${scalePercent / 100});
       transform-origin: top left;
       overflow: hidden;
     }
@@ -150,7 +253,7 @@ export function buildCalibrationTestHtml(params: {
           <h4>TESTE DE CALIBRAÇÃO SMKON</h4>
           <p>Etiqueta: ${labelWidthMm}×${labelHeightMm} mm · Página: ${pageWidthMm}×${pageHeightMm} mm</p>
           <p>Offset: X=${offsetXMm}mm Y=${offsetYMm}mm · Escala=${scalePercent}%</p>
-          <p>Impressora: ${printerName || "Padrão do sistema"}</p>
+          <p>Impressora: ${safePrinter}</p>
         </div>
         <div class="cross"></div>
         <div class="ruler">

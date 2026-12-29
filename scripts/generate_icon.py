@@ -16,6 +16,9 @@ if icon.width != icon.height:
     top = (icon.height - side) // 2
     icon = icon.crop((left, top, left + side, top + side))
 
+favicon_dir = ROOT / "public" / "branding"
+icon.resize((64, 64), Image.Resampling.LANCZOS).save(favicon_dir / "favicon.png", format="PNG", optimize=True)
+
 icon = icon.resize((256, 256), Image.Resampling.LANCZOS)
 icon.save(OUT / "icon.png", format="PNG", optimize=True)
 icon.save(OUT / "icon.ico", format="ICO",

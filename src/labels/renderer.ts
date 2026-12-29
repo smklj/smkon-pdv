@@ -11,6 +11,31 @@ function escHtml(v: unknown): string {
   return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 }
 
+function safeNum(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function safeColor(v: unknown, fallback: string): string {
+  const s = String(v ?? "").trim();
+  if (s === "transparent") return "transparent";
+  if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+  if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)$/.test(s)) return s;
+  return fallback;
+}
+
+function safeImageDataUrl(v: unknown): string | null {
+  const s = String(v ?? "").trim();
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) {
+    return s.replace(/\s+/g, "");
+  }
+  return null;
+}
+
+const ALLOWED_WEIGHTS = new Set(["100", "200", "300", "400", "500", "600", "700", "800", "900", "normal", "bold"]);
+const ALLOWED_STYLES = new Set(["normal", "italic", "oblique"]);
+const ALLOWED_ALIGNS = new Set(["left", "center", "right"]);
+
 export interface RenderedLabelItem {
   ctx: LabelVariableContext;
   quantity: number;
@@ -27,44 +52,46 @@ export async function renderSingleLabelHtml(
   const parts: string[] = [];
 
   for (const el of sorted) {
-    const transform = el.rotation ? `transform:rotate(${el.rotation}deg);transform-origin:center center;` : "";
-    const opacity = el.opacity !== undefined ? `opacity:${el.opacity};` : "";
-    const baseStyle = `position:absolute;left:${el.x}mm;top:${el.y}mm;width:${el.width}mm;height:${el.height}mm;${transform}${opacity}overflow:hidden;box-sizing:border-box;`;
+    const rot = safeNum(el.rotation, 0);
+    const transform = rot ? `transform:rotate(${rot}deg);transform-origin:center center;` : "";
+    const opacity = el.opacity !== undefined ? `opacity:${Math.max(0, Math.min(1, safeNum(el.opacity, 1)))};` : "";
+    const baseStyle = `position:absolute;left:${safeNum(el.x)}mm;top:${safeNum(el.y)}mm;width:${Math.max(0.1, safeNum(el.width, 10))}mm;height:${Math.max(0.1, safeNum(el.height, 4))}mm;${transform}${opacity}overflow:hidden;box-sizing:border-box;`;
 
     if (el.type === "line" || el.type === "divider") {
-      const stroke = el.strokeColor || el.color || "#111111";
-      const sw = Math.max(0.15, el.strokeWidth ?? 0.3);
+      const stroke = safeColor(el.strokeColor || el.color, "#111111");
+      const sw = Math.max(0.15, safeNum(el.strokeWidth, 0.3));
       parts.push(
-        `<div style="${baseStyle}display:flex;align-items:center;"><div style="width:100%;height:${sw}mm;background:${escHtml(stroke)};"></div></div>`
+        `<div style="${baseStyle}display:flex;align-items:center;"><div style="width:100%;height:${sw}mm;background:${stroke};"></div></div>`
       );
       continue;
     }
 
     if (el.type === "rect" || el.type === "border") {
-      const bg = el.backgroundColor && el.backgroundColor !== "transparent" ? el.backgroundColor : "transparent";
-      const stroke = el.strokeColor || "#111111";
-      const sw = el.strokeWidth ?? (el.type === "border" ? 0.35 : 0.25);
-      const rad = el.borderRadius ?? 0;
+      const bg = safeColor(el.backgroundColor, "transparent");
+      const stroke = safeColor(el.strokeColor, "#111111");
+      const sw = Math.max(0, safeNum(el.strokeWidth, el.type === "border" ? 0.35 : 0.25));
+      const rad = Math.max(0, safeNum(el.borderRadius, 0));
       parts.push(
-        `<div style="${baseStyle}background:${escHtml(bg)};border:${sw}mm solid ${escHtml(stroke)};border-radius:${rad}mm;"></div>`
+        `<div style="${baseStyle}background:${bg};border:${sw}mm solid ${stroke};border-radius:${rad}mm;"></div>`
       );
       continue;
     }
 
     if (el.type === "circle" || el.type === "ellipse") {
-      const bg = el.backgroundColor && el.backgroundColor !== "transparent" ? el.backgroundColor : "transparent";
-      const stroke = el.strokeColor || "#111111";
-      const sw = el.strokeWidth ?? 0.25;
+      const bg = safeColor(el.backgroundColor, "transparent");
+      const stroke = safeColor(el.strokeColor, "#111111");
+      const sw = Math.max(0, safeNum(el.strokeWidth, 0.25));
       parts.push(
-        `<div style="${baseStyle}background:${escHtml(bg)};border:${sw}mm solid ${escHtml(stroke)};border-radius:50%;"></div>`
+        `<div style="${baseStyle}background:${bg};border:${sw}mm solid ${stroke};border-radius:50%;"></div>`
       );
       continue;
     }
 
     if (el.type === "image" || el.type === "logo") {
-      if (el.imageDataUrl) {
+      const cleanSrc = safeImageDataUrl(el.imageDataUrl);
+      if (cleanSrc) {
         parts.push(
-          `<div style="${baseStyle}"><img src="${el.imageDataUrl}" style="width:100%;height:100%;object-fit:contain;display:block;" /></div>`
+          `<div style="${baseStyle}"><img src="${cleanSrc}" style="width:100%;height:100%;object-fit:contain;display:block;" /></div>`
         );
       }
       continue;
@@ -78,8 +105,8 @@ export async function renderSingleLabelHtml(
         widthMm: el.width,
         heightMm: el.barcodeHeightMm || Math.max(4, el.height - 2.5),
         showText: el.showBarcodeText !== false,
-        color: el.color || "#111111",
-        backgroundColor: el.backgroundColor || "#ffffff",
+        color: safeColor(el.color, "#111111"),
+        backgroundColor: safeColor(el.backgroundColor, "#ffffff"),
         marginMm: el.barcodeMarginMm ?? 0.4
       });
       if (res.valid) {
@@ -94,7 +121,7 @@ export async function renderSingleLabelHtml(
 
     if (el.type === "qrcode") {
       const val = interpolateLabelText(el.text, el.variableKey || "product.sku", ctx, "text");
-      const qrSvg = await renderQrSvgString(val, el.color || "#111111", el.backgroundColor || "#ffffff");
+      const qrSvg = await renderQrSvgString(val, safeColor(el.color, "#111111"), safeColor(el.backgroundColor, "#ffffff"));
       parts.push(
         `<div style="${baseStyle}display:flex;align-items:center;justify-content:center;">${qrSvg.replace("<svg ", '<svg style="width:100%;height:100%;" ')}</div>`
       );
@@ -106,22 +133,22 @@ export async function renderSingleLabelHtml(
       el.type === "custom_field" && el.customValue !== undefined
         ? el.customValue
         : interpolateLabelText(el.text, el.variableKey, ctx, el.format);
-    const bg = el.backgroundColor && el.backgroundColor !== "transparent" ? el.backgroundColor : "transparent";
-    const align = el.textAlign || "left";
+    const bg = safeColor(el.backgroundColor, "transparent");
+    const align = ALLOWED_ALIGNS.has(String(el.textAlign || "")) ? String(el.textAlign) : "left";
     const justify = align === "center" ? "center" : align === "right" ? "flex-end" : "flex-start";
-    const fontFamily = el.fontFamily || "Arial, sans-serif";
-    const fontSize = el.fontSize || 8;
-    const fontWeight = el.fontWeight || "400";
-    const fontStyle = el.fontStyle || "normal";
-    const color = el.color || "#111111";
+    const fontFamily = String(el.fontFamily || "Arial, sans-serif").replace(/[;"{}<>]/g, "");
+    const fontSize = Math.max(3, Math.min(120, safeNum(el.fontSize, 8)));
+    const fontWeight = ALLOWED_WEIGHTS.has(String(el.fontWeight || "")) ? String(el.fontWeight) : "400";
+    const fontStyle = ALLOWED_STYLES.has(String(el.fontStyle || "")) ? String(el.fontStyle) : "normal";
+    const color = safeColor(el.color, "#111111");
 
     parts.push(
-      `<div style="${baseStyle}background:${escHtml(bg)};color:${escHtml(color)};font-family:${escHtml(fontFamily)};font-size:${fontSize}pt;font-weight:${fontWeight};font-style:${fontStyle};text-align:${align};display:flex;align-items:center;justify-content:${justify};line-height:1.1;word-break:break-word;padding:0 0.3mm;"><span>${escHtml(content)}</span></div>`
+      `<div style="${baseStyle}background:${bg};color:${color};font-family:${escHtml(fontFamily)};font-size:${fontSize}pt;font-weight:${fontWeight};font-style:${fontStyle};text-align:${align};display:flex;align-items:center;justify-content:${justify};line-height:1.1;word-break:break-word;padding:0 0.3mm;"><span>${escHtml(content)}</span></div>`
     );
   }
 
-  const bg = settings.backgroundColor || "#ffffff";
-  return `<div class="smkon-label-unit" style="position:relative;width:${widthMm}mm;height:${heightMm}mm;background:${escHtml(bg)};overflow:hidden;">${parts.join("")}</div>`;
+  const bg = safeColor(settings.backgroundColor, "#ffffff");
+  return `<div class="smkon-label-unit" style="position:relative;width:${safeNum(widthMm, 40)}mm;height:${safeNum(heightMm, 25)}mm;background:${bg};overflow:hidden;">${parts.join("")}</div>`;
 }
 
 export async function renderPrintDocumentHtml(params: {
@@ -134,8 +161,15 @@ export async function renderPrintDocumentHtml(params: {
   offsetXMm?: number;
   offsetYMm?: number;
   scalePercent?: number;
+  /** Escala horizontal/vertical independente (calibração por eixo). Sobrepõe scalePercent no respectivo eixo. */
+  scaleXPercent?: number;
+  scaleYPercent?: number;
 }): Promise<{ html: string; pageWidthMm: number; pageHeightMm: number; totalPages: number }> {
   const { elements, widthMm, heightMm, settings, paper, items, offsetXMm = 0, offsetYMm = 0, scalePercent = 100 } = params;
+  const offsetX = safeNum(offsetXMm, 0);
+  const offsetY = safeNum(offsetYMm, 0);
+  const scaleX = safeNum(params.scaleXPercent ?? scalePercent, 100) / 100;
+  const scaleY = safeNum(params.scaleYPercent ?? scalePercent, 100) / 100;
 
   // Expand items into flat list of label contexts with sequential numbers
   const expanded: LabelVariableContext[] = [];
@@ -185,7 +219,7 @@ export async function renderPrintDocumentHtml(params: {
 
     pages.push(
       `<div class="smkon-print-page" style="position:relative;width:${paper.page_width_mm}mm;height:${paper.page_height_mm}mm;overflow:hidden;page-break-after:always;">` +
-        `<div style="position:absolute;inset:0;transform:translate(${offsetXMm}mm,${offsetYMm}mm) scale(${(scalePercent || 100) / 100});transform-origin:top left;">` +
+        `<div style="position:absolute;inset:0;transform:translate(${offsetX}mm,${offsetY}mm) scale(${scaleX},${scaleY});transform-origin:top left;">` +
           cellHtmls.join("") +
         `</div>` +
       `</div>`

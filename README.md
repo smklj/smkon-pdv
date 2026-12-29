@@ -1,4 +1,4 @@
-# SMKON PDV — v2.8.2
+# SMKON PDV — v2.8.3
 
 Aplicação desktop de ponto de venda para varejo, construída com Electron, React, TypeScript e SQLite local.
 
@@ -30,6 +30,8 @@ Aplicação desktop de ponto de venda para varejo, construída com Electron, Rea
 | Relatórios financeiros detalhados | Sim | Não |
 | Backup e restauração | Sim | Não |
 
+> Desde as versões 2.8.x também existe o papel **Gerente de Unidade** (`manager`) e permissões finas por operador aplicadas no processo principal do Electron (`electron/platform/rbac.ts`). A tabela acima descreve a matriz original de dois papéis; consulte a tela **Operadores** para o conjunto efetivo de permissões de cada usuário.
+
 ## Novidades da versão 1.7.0 — identidade visual e fechamento de caixa
 - Aplicação das artes oficiais fornecidas para a marca SMKON: logo principal, símbolo, ícone do aplicativo e favicon.
 - Tela de autenticação e menu lateral passam a exibir a identidade SMKON em vez do monograma provisório.
@@ -57,12 +59,13 @@ O pacote de logos informa que as imagens foram recortadas e ampliadas de uma pra
 - SQLite local em modo WAL, transações e isolamento de contexto do Electron.
 
 ## Limitações importantes
-- Esta versão não possui emissão NFC-e/NF-e nem homologação SEFAZ.
-- O comprovante impresso é **não fiscal**.
-- Não há ainda integração TEF, PIX dinâmico, sincronização multi-terminal ou licenciamento SaaS.
+- O código já inclui emissão/cancelamento/contingência de NFC-e (Modelo 65), PIX estático e dinâmico (Mercado Pago/Asaas), maquininha Mercado Pago Point, sincronização Supabase (outbox + RLS) e licenciamento Ed25519. **A homologação em SEFAZ, a captura real em maquininha, a impressão em hardware térmico/balança e a sincronização em nuvem de produção dependem de credenciais, secrets e testes no ambiente do cliente** — não são garantidas apenas pelo build local.
+- O comprovante padrão continua sendo **não fiscal**; a NFC-e e o DANFE são fluxos separados, sujeitos à configuração fiscal do emitente.
+- A nuvem é opcional: nenhuma venda depende de internet. O SQLite local é a fonte de verdade operacional; a fila outbox só marca um evento como sincronizado após confirmação do servidor.
 - O PIN protege o acesso local do aplicativo; não substitui criptografia de disco, controles do Windows ou segurança física do terminal.
 - Um operador autorizado pode executar operações de caixa; o estabelecimento deve manter políticas próprias de conferência e supervisão.
-- Ainda é necessário compilar e testar o aplicativo em Windows real antes de distribuição comercial.
+- Os instaladores não são assinados com certificado Authenticode nesta etapa; o Windows SmartScreen pode exibir aviso de origem desconhecida.
+- Sempre valide o fluxo em um Windows real (incluindo o build legado Win7/8/8.1, quando aplicável) antes da distribuição comercial.
 
 ## Requisitos
 - Windows 10/11 64-bit
@@ -211,3 +214,26 @@ Para gerar os ícones localmente, instale Pillow com `python -m pip install Pill
 - Aplicadas a logo principal e o símbolo oficiais enviados para o projeto.
 - O ícone do aplicativo Windows é gerado diretamente da arte oficial em múltiplas resoluções.
 - O favicon utiliza a arte oficial do aplicativo.
+
+## v2.8.3 — Auditoria de qualidade, acessibilidade e segurança
+
+- **Modais acessíveis:** componente reutilizável `ModalBackdrop` com `role="dialog"`, `aria-modal`, foco inicial, contenção de foco (Tab), fechamento por Esc e clique no fundo; aplicado aos modais do PDV, configurações, etiquetas, módulos administrativos e universais.
+- **Confirmações in-app:** substituição de `window.confirm` por `ConfirmModal` em backup, liberação de mesa e etiquetas.
+- **Formulários:** botões de envio bloqueados durante operações (`busy`), mensagens de erro inline e validação de PIN (6 a 12 dígitos) e de limites em centavos.
+- **Dinheiro em centavos:** abertura/fechamento de caixa e limites de crédito usam `toCents`/`fromCents`; arredondamento explícito e soma consistente entre parcelas/pagamentos.
+- **Leitor de código de barras:** suporte a multiplicidade (`2*SKU`, `2xSKU`, `1,5*CODIGO`), `AudioContext` compartilhado no beep e intervalo máximo ajustável para leitores HID mais lentos.
+- **Fiscal e pagamentos:** justificativa de cancelamento validada (mínimo 15 caracteres), status de outbox/entidade/operação traduzidos em pt-BR, tratamento de erros nos handlers de nuvem e tokens de tema nos avisos fiscais.
+- **Ponto de venda:** cancelamento de pedido pendente na maquininha Point ao fechar o modal; Enter fecha a venda concluída sem interferir nos botões de NFC-e/DANFE; atualização da segunda tela do cliente sem recarregar a página a cada item; versão exibida a partir do `package.json`; indicador de conexão reflete o estado real de rede.
+- **Etiquetas e impressão:** regras `@media print` escopadas em `body.printing-labels`; botão de imprimir etiquetas do produto usa o fluxo dedicado; workspace responsivo em telas menores; CSS de rodapé do carrinho separado em opções roláveis + resumo fixo.
+- **Identidade e empacotamento:** favicon PNG 64×64 gerado a partir da arte oficial (`scripts/generate_icon.py`); assets não referenciados removidos de `public/branding/`; script de build legado e documentação padronizados como SMKON PDV.
+- **Segurança/RBAC:** permissões efetivas e allowlists revisadas no processo principal; validação de caminhos e limites de importação nos handlers IPC; sessão mantida apenas em memória e segredos criptografados via `safeStorage`.
+- **Documentação:** README, docs de instaladores/planos comerciais e workflow CI alinhados ao estado real do código.
+
+## v2.8.3 - Nova identidade visual SMKON e Frente de Caixa Rápida
+
+- **Marca oficial atualizada:** novos assets em `public/branding/` (monograma, logos horizontais/verticais, wordmark e versões monocromáticas) gerados a partir das 16 artes originais guardadas em `docs/branding/originals/`. Mapa completo imagem → uso em `docs/branding/README.md`.
+- **Aplicação da marca:** sidebar (`BrandMark`), login/loading (logo vertical claro/escuro), ícone do executável/instalador/favicon (`scripts/generate_icon.py`), tela do cliente (`electron/main.ts`) e CSS de autenticação renovado.
+- **Frente de Caixa Rápida em tela cheia:** novo componente `src/components/pos/PosFullscreen.tsx` + `src/styles/pos-fullscreen.css`, fiel aos mockups claro/escuro, com cabeçalho de status e relógio dourado, lançamento por descrição/código/grade, pré-visualização do produto, formas de pagamento (1)/(2) com QR PIX, total líquido/pago/troco e painel de itens.
+- **Atalhos do caixa:** F1 desconto geral %, F2 nova venda, F3 pesquisa avançada, F4 alterar venda, F5 forma de pagamento, F6 excluir último item, F7/F8 cupom 80/58mm, F9 localizar venda, F10 cliente, F11 cancelar venda, Alt+F finalizar, Q quantidade, D descrição e P produtos.
+- **Impressão sob demanda:** `sales:print-receipt` aceita largura opcional (58/80mm) para os atalhos F7/F8 sem alterar a configuração padrão da impressora.
+- **Leitor de código de barras:** captura global movida para a Frente de Caixa em tela cheia, respeitando modais abertos e mantendo suporte a multiplicidade (`2*SKU`) e balança EAN-13.

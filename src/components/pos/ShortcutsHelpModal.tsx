@@ -1,18 +1,19 @@
 import { Keyboard, X } from "lucide-react";
 import { POS_SHORTCUTS } from "../../constants/pos";
+import { ModalBackdrop } from "../ModalBackdrop";
 
 export function ShortcutsHelpModal({ onClose }: { onClose: () => void }) {
   const categories = ["Operação", "Carrinho", "Pagamento"] as const;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal small-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Atalhos de teclado do PDV">
+    <ModalBackdrop onClose={onClose}>
+      <div className="modal small-modal" aria-label="Atalhos de teclado do PDV">
         <div className="modal-head">
           <div>
             <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Keyboard size={18} /> Atalhos do Caixa
             </h2>
-            <p>Operação 100% keyboard-first. Leitor de código de barras funciona sem clicar na busca.</p>
+            <p>Na Frente de caixa em tela cheia os atalhos seguem o mapa oficial. O leitor de código de barras funciona sem clicar na busca.</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Fechar">
             <X size={18} />
@@ -37,6 +38,6 @@ export function ShortcutsHelpModal({ onClose }: { onClose: () => void }) {
           <button type="button" className="primary" onClick={onClose}>Entendi</button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }

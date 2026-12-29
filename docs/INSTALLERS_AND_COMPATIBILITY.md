@@ -1,13 +1,13 @@
-# Instaladores, Compatibilidade e Distribuição — SAS PDV
+# Instaladores, Compatibilidade e Distribuição — SMKON PDV
 
 ## 1. Pacotes Oficiais Gerados (`release/`)
 1. **Instalador Windows Legado (Windows 7, 8 e 8.1):**
-   - Arquivo: `release/SAS-PDV-Windows-7-8-8.1-Setup.exe`
+   - Arquivo: `release/SMKON-PDV-Windows-7-8-8.1-Setup.exe` (x64) ou `release/SMKON-PDV-Windows-7-8-8.1-32bit-Setup.exe` (ia32 via `npm run dist:win:legacy32`).
    - Runtime: Electron `22.3.27` + `better-sqlite3@9.6.0` (última linha oficial do Electron com suporte a Windows 7/8/8.1).
    - Script de build: `npm run dist:win:legacy` (`scripts/build-legacy.mjs`).
 2. **Instalador Windows Moderno (Windows 10 e 11):**
-   - Arquivo: `release/SAS-PDV-Windows-10-11-Setup.exe`
-   - Runtime: Electron `33.4.11` + `better-sqlite3@11.8.1`.
+   - Arquivo: `release/SMKON-PDV-Windows-10-11-Setup.exe`
+   - Runtime: Electron `33` + `better-sqlite3@11.8.1`.
    - Script de build: `npm run dist:win` (`electron-builder --win nsis`).
 3. **Integridade:** Checksums SHA-256 registrados em `release/SHA256SUMS.txt`.
 

@@ -72,7 +72,11 @@ export function useCartAutoPersistence(params: {
   const { enabled, products, cart, customerId, discountType, discountInput, notes, payment, onRestore } = params;
 
   useEffect(() => {
-    if (!enabled || restoredOnceRef.current || !products.length) return;
+    if (!enabled) {
+      restoredOnceRef.current = false;
+      return;
+    }
+    if (restoredOnceRef.current || !products.length) return;
     restoredOnceRef.current = true;
 
     const snapshot = loadCartSnapshot();
@@ -81,8 +85,10 @@ export function useCartAutoPersistence(params: {
     const items: CartItem[] = [];
     for (const entry of snapshot.items) {
       const prod = products.find((p) => p.id === entry.productId);
-      if (!prod || prod.stock <= 0) continue;
-      const qty = Math.min(prod.stock, normalizeQty(entry.quantity));
+      if (!prod) continue;
+      const isService = prod.item_type === "service";
+      if (!isService && prod.stock <= 0) continue;
+      const qty = isService ? normalizeQty(entry.quantity) : Math.min(prod.stock, normalizeQty(entry.quantity));
       if (qty <= 0) continue;
       items.push({
         product: prod,

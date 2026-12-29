@@ -68,7 +68,7 @@ declare global {
       listHeldSales: () => Promise<HeldSale[]>;
       saveHeldSale: (input:{label:string;customerId?:string;items:Array<{productId:string;quantity:number;discountAmount?:number}>;discountAmount?:number;notes?:string}) => Promise<HeldSale>;
       deleteHeldSale: (id:string) => Promise<{success:boolean}>;
-      printReceipt: (saleId:string) => Promise<{success:boolean;usedSystemDialog?:boolean;fallback?:boolean;rawEscPos?:boolean}>;
+      printReceipt: (saleId:string, paperWidth?: 58 | 80) => Promise<{success:boolean;usedSystemDialog?:boolean;fallback?:boolean;rawEscPos?:boolean}>;
       getPrinterSettings: () => Promise<PrinterSettings>;
       savePrinterSettings: (settings:Partial<PrinterSettings>) => Promise<PrinterSettings>;
       listPrinters: () => Promise<Array<{name:string;displayName:string;isDefault:boolean;status:number}>>;
@@ -84,13 +84,17 @@ declare global {
       emitNfce: (saleId:string) => Promise<FiscalDocument>;
       retransmitNfce: (docId:string) => Promise<FiscalDocument>;
       cancelNfce: (docId:string, reason:string) => Promise<FiscalDocument>;
-      printDanfe: (docId:string) => Promise<{success:boolean}>;
+      printDanfe: (docId:string) => Promise<{success:boolean;rawEscPos?:boolean}>;
+      checkSefazStatus: () => Promise<{cStat:string;xMotivo:string;online:boolean}>;
+      inutilizeNfce: (input: { serie: number; startNumber: number; endNumber: number; reason: string }) => Promise<{cStat:string;xMotivo:string;nProt:string|null}>;
+      exportFiscalXmls: (monthYm?: string) => Promise<{canceled:boolean;filePath?:string;count:number;month?:string}>;
       getPaymentIntegrations: () => Promise<PaymentIntegrations>;
       savePaymentIntegrations: (input: Partial<PaymentIntegrations> & {pix_token?:string;tef_token?:string}) => Promise<{success:boolean}>;
       createDynamicPix: (amount:number, description:string, customerId?:string) => Promise<{configured:boolean;mode:"static"|"dynamic";provider:string;chargeId?:string;payload?:string;svg?:string;pixKey?:string;status?:string;expiresAt?:string|null}>;
       checkDynamicPixStatus: (chargeId:string) => Promise<{status:"pending"|"approved"|"cancelled"|"expired";rawStatus:string}>;
       createPointOrder: (amount:number, method:"Débito"|"Crédito", installments:number, externalReference:string) => Promise<{orderId:string;status:string}>;
       checkPointOrder: (orderId:string) => Promise<{status:"pending"|"approved"|"cancelled";rawStatus:string;nsu?:string|null}>;
+      cancelPointOrder: (orderId:string) => Promise<{success:boolean}>;
       currentCash: () => Promise<CashSession | null>;
       listCashSessions: () => Promise<CashSession[]>;
       openCash: (amount:number) => Promise<CashSession>;
@@ -217,8 +221,11 @@ declare global {
       closeCustomerDisplay: () => Promise<{open:boolean}>;
       readDiagnostics: () => Promise<{version:string;platform:string;databasePath:string;logs:string}>;
       exportDiagnostics: () => Promise<{canceled:boolean;filePath?:string}>;
+      openExternal: (url: string) => Promise<{success:boolean}>;
+      readScaleWeight: (comPort: string, baudRate?: number) => Promise<{weightKg:number;raw:string}>;
       getLicenseStatus: () => Promise<LicenseState>;
       saveLicenseToken: (rawJson: string) => Promise<LicenseState>;
+      checkLicenseOnline: () => Promise<{activated:boolean;message?:string;license?:LicenseState}>;
     }
   }
 }

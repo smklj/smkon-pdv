@@ -6,6 +6,55 @@ import {
 } from "lucide-react";
 import type { CloudStatus, CloudTenant, FiscalDocument, FiscalSettings, PaymentIntegrations, PrinterSettings, SyncOutboxItem } from "../types";
 import { dateTime } from "./PosModals";
+import { ModalBackdrop } from "./ModalBackdrop";
+
+type StoreForm = {
+  store_name: string;
+  legal_name: string;
+  document: string;
+  phone: string;
+  address: string;
+  city: string;
+  pix_key: string;
+  receipt_footer: string;
+  low_stock_threshold: string;
+};
+
+const OUTBOX_STATUS_LABEL: Record<SyncOutboxItem["status"], string> = {
+  pending: "Pendente",
+  processing: "Enviando",
+  synced: "Sincronizado",
+  failed: "Falhou"
+};
+
+const OUTBOX_ENTITY_LABEL: Record<string, string> = {
+  sale: "Venda",
+  sale_item: "Item de venda",
+  customer: "Cliente",
+  product: "Produto",
+  supplier: "Fornecedor",
+  purchase: "Compra",
+  cash_session: "Sessão de caixa",
+  fiscal_document: "Documento fiscal",
+  accounts_receivable: "Conta a receber",
+  receivable_payment: "Recebimento",
+  service_order: "Ordem de serviço",
+  lead: "Lead",
+  task: "Tarefa",
+  stock_movement: "Movimentação de estoque"
+};
+
+const OUTBOX_OPERATION_LABEL: Record<string, string> = {
+  create: "Criação",
+  update: "Atualização",
+  delete: "Exclusão",
+  cancel: "Cancelamento",
+  upsert: "Sincronização",
+  "sale.created": "Venda concluída",
+  "sale.cancelled": "Venda cancelada",
+  "cash.opened": "Caixa aberto",
+  "cash.closed": "Caixa fechado"
+};
 
 const UFS = [
   "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "MT",
@@ -24,6 +73,7 @@ export function FiscalDocumentsView({
   onNotice: (msg: string) => void;
 }) {
   const [cancelTarget, setCancelTarget] = useState<FiscalDocument | null>(null);
+  const [cancelError, setCancelError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const authorizedCount = documents.filter((d) => d.status === "authorized").length;
@@ -55,13 +105,19 @@ export function FiscalDocumentsView({
     e.preventDefault();
     if (!cancelTarget) return;
     const reason = String(new FormData(e.currentTarget).get("reason") || "").trim();
+    if (reason.length < 15) {
+      setCancelError("A justificativa deve ter pelo menos 15 caracteres.");
+      return;
+    }
     setBusyId(cancelTarget.id);
+    setCancelError("");
     try {
       await window.smkon.cancelNfce(cancelTarget.id, reason);
       setCancelTarget(null);
       await onRefresh();
       onNotice("NFC-e cancelada na SEFAZ com sucesso.");
     } catch (e) {
+      setCancelError(e instanceof Error ? e.message : "Não foi possível cancelar a NFC-e.");
       onNotice(e instanceof Error ? e.message : "Não foi possível cancelar a NFC-e.");
     } finally { setBusyId(null); }
   }
@@ -164,25 +220,26 @@ export function FiscalDocumentsView({
       </div>
 
       {cancelTarget && (
-        <div className="modal-backdrop">
+        <ModalBackdrop onClose={() => { if (busyId !== cancelTarget.id) { setCancelTarget(null); setCancelError(""); } }}>
           <form className="modal small-modal" onSubmit={handleCancelSubmit}>
             <div className="modal-head">
               <div>
                 <h2>Cancelar NFC-e #{cancelTarget.number}</h2>
                 <p>Envia evento 110111 de cancelamento para a SEFAZ.</p>
               </div>
-              <button type="button" className="icon-btn" onClick={() => setCancelTarget(null)}><X /></button>
+              <button type="button" className="icon-btn" aria-label="Fechar" disabled={busyId === cancelTarget.id} onClick={() => { setCancelTarget(null); setCancelError(""); }}><X /></button>
             </div>
             <label>
               Justificativa SEFAZ (mínimo 15 caracteres)
-              <input name="reason" required minLength={15} maxLength={255} autoFocus placeholder="Ex.: Cancelamento por erro de digitação no atendimento" />
+              <input name="reason" required minLength={15} maxLength={255} autoFocus disabled={busyId === cancelTarget.id} placeholder="Ex.: Cancelamento por erro de digitação no atendimento" />
             </label>
+            {cancelError && <div className="form-error" role="alert">{cancelError}</div>}
             <div className="modal-actions">
-              <button type="button" className="secondary" onClick={() => setCancelTarget(null)}>Voltar</button>
-              <button type="submit" className="primary danger-btn" disabled={busyId === cancelTarget.id}>Cancelar na SEFAZ</button>
+              <button type="button" className="secondary" disabled={busyId === cancelTarget.id} onClick={() => { setCancelTarget(null); setCancelError(""); }}>Voltar</button>
+              <button type="submit" className="primary danger-btn" disabled={busyId === cancelTarget.id}>{busyId === cancelTarget.id ? "Cancelando..." : "Cancelar na SEFAZ"}</button>
             </div>
           </form>
-        </div>
+        </ModalBackdrop>
       )}
     </section>
   );
@@ -218,8 +275,8 @@ export function SettingsView({
   onCloudRefresh,
   onNotice
 }: {
-  storeForm: { store_name: string; legal_name: string; document: string; phone: string; address: string; city: string; pix_key: string; receipt_footer: string; low_stock_threshold: string };
-  setStoreForm: (v: any) => void;
+  storeForm: StoreForm;
+  setStoreForm: (v: StoreForm) => void;
   storeBusy: boolean;
   onSaveStore: (e: FormEvent) => Promise<void>;
   printerSettings: PrinterSettings;
@@ -340,7 +397,7 @@ export function SettingsView({
             </div>
 
             <div className="printer-toggle">
-              <div><b>Abrir gaveta automaticamente em vendas em Dinheiro</b><p>Dispara o pulso elétrico RJ11 (`ESC p`) conectado atrás da impressora térmica ao concluir venda em dinheiro.</p></div>
+              <div><b>Abrir gaveta automaticamente em vendas em Dinheiro</b><p>Dispara o pulso elétrico RJ11 (comando ESC p) conectado atrás da impressora térmica ao concluir venda em dinheiro.</p></div>
               <label className="switch-label"><input type="checkbox" checked={printerSettings.autoOpenDrawer} onChange={(e) => setPrinterSettings({ ...printerSettings, autoOpenDrawer: e.target.checked })} /> Ativar</label>
             </div>
 
@@ -431,7 +488,7 @@ export function SettingsView({
             </div>
 
             {fiscalForm.cert_subject && (
-              <div className="printer-empty" style={{ background: "#edf7f2", borderColor: "#b8e1cc", color: "#146b48" }}>
+              <div className="printer-empty" style={{ background: "var(--success-bg)", borderColor: "var(--success-line)", color: "var(--success)" }}>
                 <CheckCircle2 size={14} /> Certificado A1 ativo: <strong>{fiscalForm.cert_subject}</strong>
                 {fiscalForm.cert_valid_to ? ` · Válido até ${new Date(fiscalForm.cert_valid_to).toLocaleDateString("pt-BR")}` : ""}
               </div>
@@ -454,7 +511,7 @@ export function SettingsView({
           </div>
           <div className="printer-settings-body">
             <label>Provedor PIX
-              <select value={payIntegrations.pix_provider} onChange={(e) => setPayIntegrations({ ...payIntegrations, pix_provider: e.target.value as any })}>
+              <select value={payIntegrations.pix_provider} onChange={(e) => setPayIntegrations({ ...payIntegrations, pix_provider: e.target.value as PaymentIntegrations["pix_provider"] })}>
                 <option value="static">Chave PIX estática local (BR Code offline)</option>
                 <option value="mercadopago">Mercado Pago PIX API (confirmação automática)</option>
                 <option value="asaas">Asaas PIX API (confirmação automática)</option>
@@ -465,13 +522,13 @@ export function SettingsView({
             </label>
             {payIntegrations.pix_provider === "asaas" && (
               <div className="printer-toggle">
-                <div><b>Modo Sandbox (Asaas)</b><p>Usa `sandbox.asaas.com` para testes antes de ir para produção.</p></div>
+                <div><b>Modo Sandbox (Asaas)</b><p>Usa sandbox.asaas.com para testes antes de ir para produção.</p></div>
                 <label className="switch-label"><input type="checkbox" checked={payIntegrations.pix_sandbox} onChange={(e) => setPayIntegrations({ ...payIntegrations, pix_sandbox: e.target.checked })} /> Sandbox</label>
               </div>
             )}
 
             <label>Integração Cartão / SmartPOS (TEF)
-              <select value={payIntegrations.tef_provider} onChange={(e) => setPayIntegrations({ ...payIntegrations, tef_provider: e.target.value as any })}>
+              <select value={payIntegrations.tef_provider} onChange={(e) => setPayIntegrations({ ...payIntegrations, tef_provider: e.target.value as PaymentIntegrations["tef_provider"] })}>
                 <option value="manual">Maquininha externa (informar bandeira, parcelas e NSU)</option>
                 <option value="mercadopago_point">Mercado Pago Point SmartPOS (envio direto ao terminal)</option>
               </select>
@@ -579,7 +636,7 @@ export function SettingsView({
             <div className="panel printer-settings-panel">
               <div className="panel-head">
                 <div><h3>Vínculo de Empresa, Filial e Terminal</h3><p>Associe este computador a uma empresa e filial para habilitar a fila de sincronização.</p></div>
-                <button type="button" className="secondary" disabled={cloudBusy} onClick={loadCloudDetails}><RefreshCw size={14} /> Atualizar empresas</button>
+                <button type="button" className="secondary" disabled={cloudBusy} onClick={() => { void loadCloudDetails(); }}><RefreshCw size={14} /> Atualizar empresas</button>
               </div>
               <div className="printer-settings-body">
                 {tenants.length > 0 && (
@@ -627,8 +684,14 @@ export function SettingsView({
                       }}>Vincular e ativar sync</button>
                       {cloudStatus.terminalId && (
                         <button type="button" className="secondary" disabled={cloudBusy} onClick={async () => {
-                          await window.smkon.toggleCloudSync(!cloudStatus.syncEnabled);
-                          await loadCloudDetails();
+                          setCloudBusy(true);
+                          try {
+                            await window.smkon.toggleCloudSync(!cloudStatus.syncEnabled);
+                            await loadCloudDetails();
+                            onNotice(cloudStatus.syncEnabled ? "Sincronização pausada." : "Sincronização retomada.");
+                          } catch (e) {
+                            onNotice(e instanceof Error ? e.message : "Erro ao alterar sincronização.");
+                          } finally { setCloudBusy(false); }
                         }}>{cloudStatus.syncEnabled ? "Pausar sincronização" : "Retomar sincronização"}</button>
                       )}
                     </div>
@@ -670,8 +733,14 @@ export function SettingsView({
               <div className="actions-cell">
                 {(cloudStatus?.outbox.failed ?? 0) > 0 && (
                   <button type="button" className="secondary" disabled={cloudBusy} onClick={async () => {
-                    await window.smkon.retryFailedOutbox();
-                    await loadCloudDetails();
+                    setCloudBusy(true);
+                    try {
+                      await window.smkon.retryFailedOutbox();
+                      await loadCloudDetails();
+                      onNotice("Falhas reenfileiradas para sincronização.");
+                    } catch (e) {
+                      onNotice(e instanceof Error ? e.message : "Erro ao reenfileirar falhas.");
+                    } finally { setCloudBusy(false); }
                   }}>Reenfileirar falhas</button>
                 )}
                 <button type="button" className="primary" disabled={cloudBusy || !cloudStatus?.syncEnabled} onClick={async () => {
@@ -680,6 +749,8 @@ export function SettingsView({
                     const res = await window.smkon.syncCloudNow();
                     await loadCloudDetails();
                     onNotice(res.error ? `Sync com alerta: ${res.error}` : `${res.synced} evento(s) sincronizado(s).`);
+                  } catch (e) {
+                    onNotice(e instanceof Error ? e.message : "Erro ao sincronizar.");
                   } finally { setCloudBusy(false); }
                 }}><RefreshCw size={14} /> Sincronizar agora</button>
               </div>
@@ -691,9 +762,9 @@ export function SettingsView({
                 {outboxItems.map((ev) => (
                   <tr key={ev.id}>
                     <td>{dateTime(ev.occurred_at)}</td>
-                    <td className="strong">{ev.entity_type}</td>
-                    <td>{ev.operation}</td>
-                    <td><span className={`pill ${ev.status === "synced" ? "pill-ok" : ev.status === "failed" ? "pill-warn" : "pill-neutral"}`}>{ev.status}</span></td>
+                    <td className="strong">{OUTBOX_ENTITY_LABEL[ev.entity_type] || ev.entity_type}</td>
+                    <td>{OUTBOX_OPERATION_LABEL[ev.operation] || ev.operation}</td>
+                    <td><span className={`pill ${ev.status === "synced" ? "pill-ok" : ev.status === "failed" ? "pill-warn" : "pill-neutral"}`}>{OUTBOX_STATUS_LABEL[ev.status] || ev.status}</span></td>
                     <td>{ev.attempt_count}</td>
                     <td className="audit-details">{ev.last_error || "—"}</td>
                   </tr>

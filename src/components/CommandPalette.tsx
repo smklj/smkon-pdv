@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Command, Search, X } from "lucide-react";
 import type { Customer, Product } from "../types";
 import { money } from "./PosModals";
+import { ModalBackdrop } from "./ModalBackdrop";
 
 export type CommandAction = {
   id: string;
@@ -103,8 +104,8 @@ export function CommandPalette({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal command-palette" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Busca rápida de comandos">
+    <ModalBackdrop onClose={onClose}>
+      <div className="modal command-palette" aria-label="Busca rápida de comandos">
         <div className="cmd-search-bar">
           <Search size={17} />
           <input
@@ -120,7 +121,7 @@ export function CommandPalette({
             }}
           />
           <kbd>ESC</kbd>
-          <button type="button" className="icon-btn" onClick={onClose}><X size={16} /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X size={16} /></button>
         </div>
 
         <div className="cmd-list">
@@ -148,6 +149,6 @@ export function CommandPalette({
           <span><Command size={12} /> Use <kbd>↑</kbd> <kbd>↓</kbd> e <kbd>Enter</kbd> para executar</span>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }

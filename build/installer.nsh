@@ -6,3 +6,9 @@
     Abort
   ${EndIf}
 !macroend
+
+!macro customInstall
+  ; Garante o ícone oficial da SMKON nos atalhos mesmo sem rcedit/winCodeSign
+  CreateShortCut "$DESKTOP\SMKON PDV.lnk" "$INSTDIR\SMKON PDV.exe" "" "$INSTDIR\resources\icon.ico" 0
+  CreateShortCut "$SMPROGRAMS\SMKON PDV.lnk" "$INSTDIR\SMKON PDV.exe" "" "$INSTDIR\resources\icon.ico" 0
+!macroend

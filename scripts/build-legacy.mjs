@@ -25,7 +25,7 @@ const legacyPkg = {
   name: rootPkg.name,
   version: rootPkg.version,
   private: true,
-  author: rootPkg.author || "SAS PDV",
+  author: rootPkg.author || "SMKON Sistemas",
   description: `${rootPkg.description} (Edição Legada Win7/8/8.1)`,
   main: "dist-electron/main.js",
   dependencies: {
@@ -38,7 +38,7 @@ const legacyPkg = {
   },
   build: {
     appId: "br.com.smkon.pdv.legacy",
-    productName: "SAS PDV",
+    productName: "SMKON PDV",
     directories: {
       output: path.join(rootDir, "release"),
     },
@@ -54,8 +54,8 @@ const legacyPkg = {
       target: [{ target: "nsis", arch: [arch] }],
       artifactName:
         arch === "ia32"
-          ? "SAS-PDV-Windows-7-8-8.1-32bit-Setup.${ext}"
-          : "SAS-PDV-Windows-7-8-8.1-Setup.${ext}",
+          ? "SMKON-PDV-Windows-7-8-8.1-32bit-Setup.${ext}"
+          : "SMKON-PDV-Windows-7-8-8.1-Setup.${ext}",
       icon: "build/icon.ico",
       signAndEditExecutable: false,
     },
@@ -68,7 +68,7 @@ const legacyPkg = {
       installerIcon: "build/icon.ico",
       uninstallerIcon: "build/icon.ico",
       installerHeaderIcon: "build/icon.ico",
-      shortcutName: "SAS PDV",
+      shortcutName: "SMKON PDV",
       createStartMenuShortcut: true,
     },
   },

@@ -479,45 +479,53 @@ export function createLabelService(db: Database.Database) {
     return db.prepare("SELECT * FROM label_printer_profiles WHERE id=?").get(id) as LabelPrinterProfile;
   };
 
+  const deletePrinterProfile = (id: string) => {
+    const profile = db.prepare("SELECT * FROM label_printer_profiles WHERE id=?").get(id) as LabelPrinterProfile | undefined;
+    if (!profile) throw new Error("Perfil de impressora não encontrado.");
+    if (profile.is_default) throw new Error("Não é possível excluir o perfil padrão. Defina outro perfil como padrão primeiro.");
+    db.prepare("DELETE FROM label_printer_profiles WHERE id=?").run(id);
+    return { success: true };
+  };
+
   const listCalibrations = () =>
     db.prepare("SELECT * FROM label_calibrations ORDER BY datetime(updated_at) DESC").all() as LabelCalibration[];
 
   const saveCalibration = (input: Partial<LabelCalibration>, operator?: OperatorInfo) => {
     if (!input.printer_profile_id) throw new Error("Selecione um perfil de impressora.");
-    const id = input.id?.trim() || randomUUID();
-    const existing = db.prepare("SELECT id FROM label_calibrations WHERE id=?").get(id);
-    if (existing) {
+    const printerExists = db.prepare("SELECT id FROM label_printer_profiles WHERE id=?").get(input.printer_profile_id);
+    if (!printerExists) throw new Error("Perfil de impressora não encontrado.");
+    const paperProfileId = input.paper_profile_id || null;
+    // Upsert determinístico: um registro por (impressora, formato), atualizando também quando o id não é enviado.
+    const existingById = input.id?.trim()
+      ? (db.prepare("SELECT id FROM label_calibrations WHERE id=?").get(input.id.trim()) as { id: string } | undefined)
+      : undefined;
+    const existingByPair = existingById
+      ? undefined
+      : (db
+          .prepare("SELECT id FROM label_calibrations WHERE printer_profile_id=? AND COALESCE(paper_profile_id,'') = COALESCE(?, '')")
+          .get(input.printer_profile_id, paperProfileId) as { id: string } | undefined);
+    const id = existingById?.id || existingByPair?.id || randomUUID();
+    const values = [
+      paperProfileId,
+      Number(input.offset_x_mm ?? 0) || 0,
+      Number(input.offset_y_mm ?? 0) || 0,
+      Math.max(0.5, Math.min(2, Number(input.scale_x ?? 1) || 1)),
+      Math.max(0.5, Math.min(2, Number(input.scale_y ?? 1) || 1)),
+      Math.max(1, Math.min(15, Math.round(Number(input.darkness ?? 8) || 8))),
+      input.notes || null,
+      operator?.name || null
+    ] as const;
+    if (existingById || existingByPair) {
       db.prepare(`
         UPDATE label_calibrations SET
           paper_profile_id=?, offset_x_mm=?, offset_y_mm=?, scale_x=?, scale_y=?, darkness=?, notes=?, updated_by=?, updated_at=CURRENT_TIMESTAMP
         WHERE id=?
-      `).run(
-        input.paper_profile_id || null,
-        Number(input.offset_x_mm ?? 0) || 0,
-        Number(input.offset_y_mm ?? 0) || 0,
-        Math.max(0.5, Math.min(2, Number(input.scale_x ?? 1) || 1)),
-        Math.max(0.5, Math.min(2, Number(input.scale_y ?? 1) || 1)),
-        Math.max(1, Math.min(15, Math.round(Number(input.darkness ?? 8) || 8))),
-        input.notes || null,
-        operator?.name || null,
-        id
-      );
+      `).run(...values, id);
     } else {
       db.prepare(`
         INSERT INTO label_calibrations (id, printer_profile_id, paper_profile_id, offset_x_mm, offset_y_mm, scale_x, scale_y, darkness, notes, updated_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        input.printer_profile_id,
-        input.paper_profile_id || null,
-        Number(input.offset_x_mm ?? 0) || 0,
-        Number(input.offset_y_mm ?? 0) || 0,
-        Math.max(0.5, Math.min(2, Number(input.scale_x ?? 1) || 1)),
-        Math.max(0.5, Math.min(2, Number(input.scale_y ?? 1) || 1)),
-        Math.max(1, Math.min(15, Math.round(Number(input.darkness ?? 8) || 8))),
-        input.notes || null,
-        operator?.name || null
-      );
+      `).run(id, input.printer_profile_id, ...values);
     }
     return db.prepare("SELECT * FROM label_calibrations WHERE id=?").get(id) as LabelCalibration;
   };
@@ -974,6 +982,7 @@ export function createLabelService(db: Database.Database) {
     importTemplatePayload,
     listPrinterProfiles,
     savePrinterProfile,
+    deletePrinterProfile,
     listCalibrations,
     saveCalibration,
     processStockEvent,

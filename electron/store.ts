@@ -15,6 +15,13 @@ import { createPlatformServices } from "./platform/services";
 import { ensureUniversalSchema } from "./universal/schema";
 import { createUniversalService } from "./universal/service";
 
+/** Data local YYYY-MM-DD (evita virada de dia por UTC em fusos como UTC-3). */
+function localDateIso(offsetDays = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 type ProductInput = {
   id?: string; name: string; sku: string; barcode?: string; category?: string;
   size?: string; color?: string; reference?: string; brand?: string; description?: string;
@@ -60,7 +67,8 @@ type OperatorIdentity = { id:string; name:string; role:UserRole; unit_id?:string
 export function openDatabase(filename: string) {
   const db = new Database(filename);
   db.pragma("journal_mode = WAL");
-  db.pragma("synchronous = NORMAL");
+  db.pragma("synchronous = FULL");
+  db.pragma("busy_timeout = 5000");
   db.pragma("temp_store = MEMORY");
   db.pragma("cache_size = -16000");
   db.pragma("foreign_keys = ON");
@@ -263,16 +271,26 @@ export function openDatabase(filename: string) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_payable_installments_due_status ON payable_installments(status,due_date)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_installment_payments_installment_date ON installment_payments(installment_id,payment_date)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_sync_outbox_status_next ON sync_outbox(status,next_attempt_at)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sale_payments_sale_id ON sale_payments(sale_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON cash_movements(session_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_fiscal_documents_sale_id ON fiscal_documents(sale_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_purchase_items_purchase ON purchase_items(purchase_id)");
   db.exec(`INSERT OR IGNORE INTO purchase_payables (id,purchase_id,due_date,total_amount,paid_amount,status)
     SELECT lower(hex(randomblob(16))),id,date(created_at),total,0,'open' FROM purchases`);
   db.exec(`INSERT OR IGNORE INTO payable_installments
     (id,payable_id,installment_number,due_date,total_amount,paid_amount,status)
     SELECT lower(hex(randomblob(16))),pp.id,1,pp.due_date,pp.total_amount,pp.paid_amount,pp.status
     FROM purchase_payables pp`);
+  // Only migrate truly legacy payable_payments rows (those not already mirrored in installment_payments)
   db.exec(`INSERT OR IGNORE INTO installment_payments
     (id,installment_id,payable_id,amount,method,payment_date,operator_id,operator_name,created_at)
     SELECT old.id,pi.id,old.payable_id,old.amount,old.method,old.payment_date,old.operator_id,old.operator_name,old.created_at
-    FROM payable_payments old JOIN payable_installments pi ON pi.payable_id=old.payable_id AND pi.installment_number=1`);
+    FROM payable_payments old
+    JOIN payable_installments pi ON pi.payable_id=old.payable_id AND pi.installment_number=1
+    WHERE NOT EXISTS (
+      SELECT 1 FROM installment_payments ip
+      WHERE ip.payable_id=old.payable_id AND ip.amount=old.amount AND ip.payment_date=old.payment_date AND ip.method=old.method
+    )`);
 
   // Lightweight, additive migration for databases created by earlier SMKON builds.
   const saleColumns = db.prepare("PRAGMA table_info(sales)").all() as Array<{ name: string }>;
@@ -292,6 +310,10 @@ export function openDatabase(filename: string) {
     if (!saleColumns.some(column => column.name === name)) db.exec(`ALTER TABLE sales ADD COLUMN ${name} ${definition}`);
   }
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_idempotency_key ON sales(idempotency_key) WHERE idempotency_key IS NOT NULL");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sales_cash_session ON sales(cash_session_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sales_customer_id ON sales(customer_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sales_created_status ON sales(status, created_at)");
+  try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_number_unique ON sales(number)"); } catch { db.exec("CREATE INDEX IF NOT EXISTS idx_sales_number ON sales(number)"); }
   const cashSessionColumns = db.prepare("PRAGMA table_info(cash_sessions)").all() as Array<{ name:string }>;
   for (const [name, definition] of [["opened_by","TEXT"],["opened_by_name","TEXT"],["closed_by","TEXT"],["closed_by_name","TEXT"],["expected_amount","REAL"],["difference","REAL"]] as const) {
     if (!cashSessionColumns.some(column => column.name === name)) db.exec(`ALTER TABLE cash_sessions ADD COLUMN ${name} ${definition}`);
@@ -369,15 +391,28 @@ export function openDatabase(filename: string) {
   const pinAlreadyUsed = (pin:string, excludeId?:string) => (db.prepare("SELECT id,pin_hash,pin_salt FROM operators").all() as any[])
     .some(row => row.id!==excludeId && timingSafeEqual(Buffer.from(pinDigest(pin,row.pin_salt),"hex"),Buffer.from(row.pin_hash,"hex")));
   const publicOperator = (row:any) => row ? ({id:row.id,name:row.name,role:row.role,active:row.active,unit_id:row.unit_id ?? null,created_at:row.created_at}) : null;
-  const verifySupervisorPin = (pin: string) => {
+  const supervisorAttempts = { count: 0, blockedUntil: 0 };
+  const verifySupervisorPin = (pin: string, excludeOperatorId?: string) => {
+    const now = Date.now();
+    if (supervisorAttempts.blockedUntil > now) {
+      throw new Error("Muitas tentativas de PIN de supervisor. Aguarde 60 segundos.");
+    }
     if (!validatePin(pin)) return null;
     const rows = db.prepare("SELECT * FROM operators WHERE active=1 AND role IN ('admin','manager')").all() as any[];
     for (const row of rows) {
+      if (excludeOperatorId && row.id === excludeOperatorId && row.role !== "admin") continue;
       const candidate = Buffer.from(pinDigest(pin, row.pin_salt), "hex");
       const expected = Buffer.from(row.pin_hash, "hex");
       if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
+        supervisorAttempts.count = 0;
+        supervisorAttempts.blockedUntil = 0;
         return publicOperator(row) as OperatorIdentity;
       }
+    }
+    supervisorAttempts.count += 1;
+    if (supervisorAttempts.count >= 5) {
+      supervisorAttempts.count = 0;
+      supervisorAttempts.blockedUntil = now + 60_000;
     }
     return null;
   };
@@ -642,12 +677,23 @@ export function openDatabase(filename: string) {
         throw new Error("Informe nome, SKU, preço, custo e estoque válidos.");
       }
       const id = p.id || randomUUID();
-      const existing = db.prepare("SELECT id,stock,price,barcode,size,color FROM products WHERE id=?").get(id) as {id:string;stock:number;price:number;barcode:string|null;size:string|null;color:string|null}|undefined;
-      if (existing && operator && Number(existing.price) !== Number(p.price)) {
+      const existing = db.prepare("SELECT id,stock,price,cost,promo_price,wholesale_price,wholesale_min_qty,item_type,barcode,size,color FROM products WHERE id=?").get(id) as any;
+      if (operator && operator.role !== "admin") {
         const perms = getOperatorEffectivePermissions(db, operator);
-        if (!perms.can_edit_prices) {
-          logAccessDenied(db, operator, "products:save", "Tentativa de alterar preço sem permissão.");
-          throw new Error("Seu perfil não tem permissão para alterar preços de produtos.");
+        if (!existing && !perms.can_edit_prices) {
+          logAccessDenied(db, operator, "products:save", "Tentativa de criar produto sem permissão de preços.");
+          throw new Error("Seu perfil não tem permissão para criar novos produtos.");
+        }
+        if (existing && !perms.can_edit_prices) {
+          const priceChanged = Number(existing.price) !== Number(p.price);
+          const costChanged = Number(existing.cost ?? 0) !== Number(p.cost ?? existing.cost ?? 0);
+          const promoChanged = Number(existing.promo_price ?? 0) !== Number(p.promo_price ?? 0);
+          const wholesaleChanged = Number(existing.wholesale_price ?? 0) !== Number(p.wholesale_price ?? 0) || Number(existing.wholesale_min_qty ?? 0) !== Number(p.wholesale_min_qty ?? 0);
+          const typeChanged = String(existing.item_type || "product") !== String(p.item_type || existing.item_type || "product");
+          if (priceChanged || costChanged || promoChanged || wholesaleChanged || typeChanged) {
+            logAccessDenied(db, operator, "products:save", "Tentativa de alterar preço/custo/atacarejo/tipo sem permissão.");
+            throw new Error("Seu perfil não tem permissão para alterar preços, custos, atacarejo ou tipo de produto.");
+          }
         }
       }
       const values = { id, name:p.name.trim(), sku:p.sku.trim(), barcode:p.barcode?.trim() || null,
@@ -730,6 +776,13 @@ export function openDatabase(filename: string) {
         }
       }
       enqueueSyncEvent("product", id, "upsert", { id, name: saved.name, sku: saved.sku, barcode: saved.barcode, category: saved.category, price: saved.price, cost: saved.cost, stock: saved.stock, active: saved.active, ncm: saved.ncm, cfop: saved.cfop, csosn: saved.csosn });
+      if (operator && operator.role === "operator") {
+        const perms = getOperatorEffectivePermissions(db, operator);
+        if (!perms.can_view_costs) {
+          const { cost: _c, ...rest } = saved;
+          return rest;
+        }
+      }
       return saved;
     },
     setProductActive: (id:string, active:boolean) => {
@@ -752,31 +805,75 @@ export function openDatabase(filename: string) {
         if (!sale) throw new Error("Venda não encontrada.");
         if (sale.status !== "completed") throw new Error("Esta venda já foi cancelada ou não pode ser alterada.");
         let approvedBy: OperatorIdentity | null = null;
-        if (operator && operator.role === "operator") {
+        if (operator && operator.role !== "admin") {
           const perms = getOperatorEffectivePermissions(db, operator);
           const ageMinutes = (Date.now() - new Date(String(sale.created_at).replace(" ", "T") + "Z").getTime()) / 60000;
           const withinLimit = perms.can_cancel_sales && Number(sale.total) <= perms.max_cancel_amount && ageMinutes <= perms.cancel_window_minutes;
           if (!withinLimit) {
-            approvedBy = supervisorPin ? verifySupervisorPin(supervisorPin) : null;
+            approvedBy = supervisorPin ? verifySupervisorPin(supervisorPin, operator.id) : null;
             if (!approvedBy) {
               logAccessDenied(db, operator, "sales:cancel", "Cancelamento fora do limite sem autorização de gerente/admin.");
               throw new Error("Cancelamento fora do limite do operador. Informe o PIN de um Gerente ou Administrador.");
             }
           }
         }
-        const items = db.prepare("SELECT product_id, quantity FROM sale_items WHERE sale_id=?").all(saleId) as Array<{product_id:string;quantity:number}>;
+        const authorizedNfce = db.prepare("SELECT id, number, serie FROM fiscal_documents WHERE sale_id=? AND status='authorized' LIMIT 1").get(saleId) as { id: string; number: number; serie: number } | undefined;
+        // Subtract any quantities already returned in completed sale_returns to prevent double restocking
+        const returnedRows = db.prepare(`
+          SELECT sri.product_id, COALESCE(SUM(sri.quantity), 0) AS qty
+          FROM sale_return_items sri
+          JOIN sale_returns sr ON sr.id = sri.return_id
+          WHERE sr.sale_id = ? AND sr.status = 'completed' AND sri.condition_status = 'good'
+          GROUP BY sri.product_id
+        `).all(saleId) as Array<{ product_id: string; qty: number }>;
+        const returnedMap = new Map<string, number>();
+        for (const rr of returnedRows) returnedMap.set(rr.product_id, Number(rr.qty) || 0);
+
+        const items = db.prepare("SELECT si.product_id, si.quantity, COALESCE(p.item_type, 'product') AS item_type FROM sale_items si LEFT JOIN products p ON p.id=si.product_id WHERE si.sale_id=?").all(saleId) as Array<{product_id:string;quantity:number;item_type:string}>;
         for (const item of items) {
-          db.prepare("UPDATE products SET stock=stock+? WHERE id=?").run(item.quantity, item.product_id);
-          db.prepare("INSERT INTO stock_movements (id,product_id,movement_type,quantity,reason) VALUES (?,?,?,?,?)")
-            .run(randomUUID(), item.product_id, "entry", item.quantity, `Estorno venda #${sale.number}: ${cleanReason}`);
+          const alreadyRet = returnedMap.get(item.product_id) || 0;
+          const toRestock = Math.max(0, Math.round((item.quantity - alreadyRet) * 1000) / 1000);
+          if (alreadyRet > 0) returnedMap.set(item.product_id, Math.max(0, alreadyRet - item.quantity));
+          if (toRestock <= 0 || item.item_type === "service") continue;
+          if (item.item_type === "kit") {
+            const comps = db.prepare("SELECT component_product_id, quantity FROM product_kit_items WHERE kit_product_id=?").all(item.product_id) as Array<{ component_product_id: string; quantity: number }>;
+            for (const c of comps) {
+              const compQty = Math.round(c.quantity * toRestock * 1000) / 1000;
+              db.prepare("UPDATE products SET stock=stock+? WHERE id=?").run(compQty, c.component_product_id);
+              db.prepare("INSERT INTO stock_movements (id,product_id,movement_type,quantity,reason) VALUES (?,?,?,?,?)")
+                .run(randomUUID(), c.component_product_id, "entry", compQty, `Estorno kit venda #${sale.number}: ${cleanReason}`);
+            }
+          } else {
+            db.prepare("UPDATE products SET stock=stock+? WHERE id=?").run(toRestock, item.product_id);
+            db.prepare("INSERT INTO stock_movements (id,product_id,movement_type,quantity,reason) VALUES (?,?,?,?,?)")
+              .run(randomUUID(), item.product_id, "entry", toRestock, `Estorno venda #${sale.number}: ${cleanReason}`);
+          }
+        }
+        // Cancel linked open/partial customer receivables (Crediário)
+        db.prepare("UPDATE customer_receivables SET status='cancelled', notes=COALESCE(notes,'') || ' [Venda cancelada]', updated_at=CURRENT_TIMESTAMP WHERE sale_id=? AND status IN ('open','partial')").run(saleId);
+        // Refund Crédito Loja used in this sale
+        if (sale.customer_id) {
+          const storeCreditPaid = (db.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM sale_payments WHERE sale_id=? AND method='Crédito Loja'").get(saleId) as { total: number }).total;
+          if (storeCreditPaid > 0) {
+            db.prepare(`INSERT INTO customer_profiles (customer_id, store_credit) VALUES (?, ?)
+              ON CONFLICT(customer_id) DO UPDATE SET store_credit=ROUND(store_credit+excluded.store_credit, 2), updated_at=CURRENT_TIMESTAMP`)
+              .run(sale.customer_id, Math.round(storeCreditPaid * 100) / 100);
+          }
+          // Reverse loyalty points earned on this sale
+          const loyaltyEarned = (db.prepare("SELECT COALESCE(SUM(points),0) AS pts FROM loyalty_transactions WHERE sale_id=? AND points > 0").get(saleId) as { pts: number }).pts;
+          if (loyaltyEarned > 0) {
+            db.prepare("UPDATE customer_profiles SET loyalty_points=MAX(0, loyalty_points-?), updated_at=CURRENT_TIMESTAMP WHERE customer_id=?").run(loyaltyEarned, sale.customer_id);
+            db.prepare("INSERT INTO loyalty_transactions (id, customer_id, sale_id, points, reason) VALUES (?, ?, ?, ?, ?)")
+              .run(randomUUID(), sale.customer_id, saleId, -loyaltyEarned, `Estorno venda #${sale.number}`);
+          }
         }
         db.prepare("UPDATE sales SET status='cancelled', cancellation_reason=?, cancelled_at=CURRENT_TIMESTAMP WHERE id=?")
           .run(cleanReason, saleId);
         db.prepare("UPDATE commission_entries SET status='cancelled' WHERE sale_id=?").run(saleId);
         db.prepare("INSERT INTO audit_logs (id,entity_type,entity_id,action,details) VALUES (?,?,?,?,?)")
-          .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, operator: operator?.name, approvedBy: approvedBy?.name || null }));
+          .run(randomUUID(), "sale", saleId, "sale.cancelled", JSON.stringify({ reason: cleanReason, saleNumber: sale.number, total: sale.total, itemsRestocked: items.length, hasAuthorizedNfce: Boolean(authorizedNfce), operator: operator?.name, approvedBy: approvedBy?.name || null }));
         enqueueSyncEvent("sale_cancellation", saleId, "upsert", { saleId, saleNumber: sale.number, total: sale.total, reason: cleanReason, operator: operator?.name || null });
-        return { success: true, saleNumber: sale.number };
+        return { success: true, saleNumber: sale.number, hasAuthorizedNfce: Boolean(authorizedNfce), nfceNumber: authorizedNfce?.number ?? null };
       });
       return tx();
     },
@@ -817,7 +914,7 @@ export function openDatabase(filename: string) {
       const saleDiscount = fromCents(saleDiscountCents);
       const expectedSaleTotalCents = toCents(sale.total);
       const paymentTotalCents = payments.reduce((sum, p) => sum + toCents(p.amount), 0);
-      if (Math.abs(paymentTotalCents - expectedSaleTotalCents) > 2) throw new Error("A soma dos pagamentos não confere com o total da venda.");
+      if (Math.abs(paymentTotalCents - expectedSaleTotalCents) > 0) throw new Error("A soma dos pagamentos não confere com o total da venda.");
       if (expectedSaleTotalCents > 0 && (!payments.length || payments.some(p => !allowedMethods.includes(p.method) || !Number.isFinite(p.amount) || toCents(p.amount) <= 0))) {
         throw new Error("Informe formas de pagamento e valores válidos.");
       }
@@ -853,27 +950,33 @@ export function openDatabase(filename: string) {
         const number = (db.prepare("SELECT COALESCE(MAX(number),0)+1 AS n FROM sales").get() as {n:number}).n;
         let itemsSubtotalCents = 0;
         let totalItemDiscountsCents = 0;
+        const requiredStockByProduct = new Map<string, { name: string; stock: number; needed: number }>();
         const normalizedItems: Array<{productId:string;itemType:string;quantity:number;effectiveUnitPrice:number;lineTotal:number;unitCost:number;clampedDiscount:number;originalPrice:number}> = [];
         for (const item of sale.items) {
           const product = db.prepare("SELECT * FROM products WHERE id=? AND active=1").get(item.productId) as any;
           if (!product) throw new Error("Produto não encontrado.");
           if (!Number.isFinite(item.quantity) || item.quantity <= 0) throw new Error("Quantidade inválida.");
           const itemType = String(product.item_type || "product");
-          if (itemType === "product" && product.stock < item.quantity) {
-            throw new Error(`Estoque insuficiente: ${product.name}.`);
-          }
-          if (itemType === "kit") {
+          if (itemType === "product") {
+            const acc = requiredStockByProduct.get(product.id) || { name: product.name, stock: Number(product.stock), needed: 0 };
+            acc.needed = Math.round((acc.needed + item.quantity) * 1000) / 1000;
+            requiredStockByProduct.set(product.id, acc);
+          } else if (itemType === "kit") {
             const components = db.prepare("SELECT k.component_product_id, k.quantity, p.name, p.stock FROM product_kit_items k JOIN products p ON p.id=k.component_product_id WHERE k.kit_product_id=?").all(product.id) as Array<{ component_product_id: string; quantity: number; name: string; stock: number }>;
             for (const comp of components) {
-              const needed = comp.quantity * item.quantity;
-              if (comp.stock < needed) throw new Error(`Estoque insuficiente do componente "${comp.name}" para o kit ${product.name}.`);
+              const acc = requiredStockByProduct.get(comp.component_product_id) || { name: `${comp.name} (kit ${product.name})`, stock: Number(comp.stock), needed: 0 };
+              acc.needed = Math.round((acc.needed + comp.quantity * item.quantity) * 1000) / 1000;
+              requiredStockByProduct.set(comp.component_product_id, acc);
             }
           }
           const minWholesale = Number(product.wholesale_min_qty || 0);
           const wholesalePrice = product.wholesale_price !== null && product.wholesale_price !== undefined ? Number(product.wholesale_price) : null;
-          const activePrice = (minWholesale > 0 && wholesalePrice && wholesalePrice > 0 && item.quantity >= minWholesale)
-            ? wholesalePrice
-            : Number(product.price);
+          const promoPrice = product.promo_price !== null && product.promo_price !== undefined && Number(product.promo_price) > 0 && Number(product.promo_price) < Number(product.price)
+            ? Number(product.promo_price) : null;
+          let activePrice = promoPrice ?? Number(product.price);
+          if (minWholesale > 0 && wholesalePrice && wholesalePrice > 0 && item.quantity >= minWholesale) {
+            activePrice = Math.min(activePrice, wholesalePrice);
+          }
           const unitPriceCents = toCents(activePrice);
           const grossLineCents = Math.round(item.quantity * unitPriceCents);
           const itemDiscountCents = toCents(Number(item.discountAmount ?? 0));
@@ -897,6 +1000,11 @@ export function openDatabase(filename: string) {
             originalPrice: activePrice
           });
         }
+        for (const req of requiredStockByProduct.values()) {
+          if (req.stock < req.needed - 0.0001) {
+            throw new Error(`Estoque insuficiente: ${req.name} (disponível: ${req.stock}, necessário: ${req.needed}).`);
+          }
+        }
         const itemsSubtotal = fromCents(itemsSubtotalCents);
         if (saleDiscountCents > itemsSubtotalCents) throw new Error("O desconto geral não pode ser maior que o subtotal dos itens.");
         const totalDiscountsCents = saleDiscountCents + totalItemDiscountsCents;
@@ -905,7 +1013,7 @@ export function openDatabase(filename: string) {
           const perms = getOperatorEffectivePermissions(db, operator);
           const discPct = grossTotalCents > 0 ? (totalDiscountsCents / grossTotalCents) * 100 : 0;
           if (discPct > perms.max_discount_percent + 0.01) {
-            const sup = sale.supervisorPin ? verifySupervisorPin(sale.supervisorPin) : null;
+            const sup = sale.supervisorPin ? verifySupervisorPin(sale.supervisorPin, operator.id) : null;
             if (!sup) {
               logAccessDenied(db, operator, "sales:create", `Desconto ${discPct.toFixed(1)}% excede limite de ${perms.max_discount_percent}%`);
               throw new Error(`Desconto de ${discPct.toFixed(1)}% excede seu limite (${perms.max_discount_percent}%). Informe o PIN de autorização.`);
@@ -914,7 +1022,7 @@ export function openDatabase(filename: string) {
         }
         const totalCents = Math.max(0, itemsSubtotalCents - saleDiscountCents);
         const total = fromCents(totalCents);
-        if (Math.abs(totalCents - expectedSaleTotalCents) > 2) throw new Error("O total da venda não confere.");
+        if (Math.abs(totalCents - expectedSaleTotalCents) > 0) throw new Error("O total da venda não confere.");
         const paymentLabel = totalCents === 0
           ? "Desconto integral"
           : payments.map(p => p.method).filter((method, index, all) => all.indexOf(method) === index).join(" + ");
@@ -945,7 +1053,7 @@ export function openDatabase(filename: string) {
               universal.createReceivable({
                 customerId: customer.id,
                 description: `Venda #${number} (Crediário)`,
-                dueDate: new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10),
+                dueDate: localDateIso(30),
                 totalAmount: payAmt,
                 saleId: id,
                 saleNumber: number
@@ -1111,6 +1219,16 @@ export function openDatabase(filename: string) {
     },
     listFiscalDocuments: () => db.prepare(`SELECT id,sale_id,sale_number,chave,serie,number,environment,tp_emis,status,c_stat,x_motivo,protocol,qr_code_url,cancel_protocol,cancel_reason,created_at,updated_at
       FROM fiscal_documents ORDER BY datetime(created_at) DESC LIMIT 200`).all(),
+    listContingencyFiscalDocuments: () => db.prepare(`SELECT * FROM fiscal_documents WHERE status='contingency' ORDER BY datetime(created_at) ASC LIMIT 20`).all() as any[],
+    listFiscalDocumentsForExport: (monthYm?: string) => {
+      const target = monthYm && /^\d{4}-\d{2}$/.test(monthYm)
+        ? monthYm
+        : (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; })();
+      return db.prepare(`SELECT id, chave, serie, number, status, xml_content, created_at
+        FROM fiscal_documents
+        WHERE xml_content IS NOT NULL AND strftime('%Y-%m', created_at, 'localtime') = ?
+        ORDER BY datetime(created_at) ASC`).all(target) as Array<{ id: string; chave: string; serie: number; number: number; status: string; xml_content: string; created_at: string }>;
+    },
     getFiscalDocumentById: (id:string) => db.prepare("SELECT * FROM fiscal_documents WHERE id=?").get(id) as any,
     getFiscalDocumentBySale: (saleId:string) => db.prepare("SELECT * FROM fiscal_documents WHERE sale_id=? ORDER BY datetime(created_at) DESC LIMIT 1").get(saleId) as any,
     saveFiscalDocument: (doc: {
@@ -1192,7 +1310,7 @@ export function openDatabase(filename: string) {
       return tx();
     },
     listCashMovements: () => db.prepare("SELECT * FROM cash_movements ORDER BY datetime(created_at) DESC LIMIT 300").all(),
-    cashSummary: () => {
+    cashSummary: (operator?: OperatorIdentity) => {
       const session = db.prepare("SELECT * FROM cash_sessions WHERE status='open' ORDER BY opened_at DESC LIMIT 1").get() as any;
       if (!session) return null;
       const cashSales = (db.prepare(`SELECT COALESCE(SUM(sp.amount),0) AS total FROM sale_payments sp
@@ -1201,7 +1319,12 @@ export function openDatabase(filename: string) {
       const movements = db.prepare("SELECT movement_type,COALESCE(SUM(amount),0) AS total FROM cash_movements WHERE session_id=? GROUP BY movement_type").all(session.id) as Array<any>;
       const supply = movements.find(m=>m.movement_type==="supply")?.total || 0;
       const withdrawal = movements.find(m=>m.movement_type==="withdrawal")?.total || 0;
-      return {...session,cash_sales:cashSales,supplies:supply,withdrawals:withdrawal,expected_amount:Math.round((session.opening_amount+cashSales+supply-withdrawal)*100)/100};
+      const expected = Math.round((session.opening_amount+cashSales+supply-withdrawal)*100)/100;
+      const profile = universal.getBusinessProfile();
+      if (profile.enableBlindCashClose && operator && operator.role === "operator") {
+        return { ...session, cash_sales: null, supplies: supply, withdrawals: withdrawal, expected_amount: null, blind_mode: true };
+      }
+      return {...session,cash_sales:cashSales,supplies:supply,withdrawals:withdrawal,expected_amount:expected,blind_mode:false};
     },
     cashMovement: (movementType:string, amount:number, reason:string, operator:OperatorIdentity) => {
       if (!["supply","withdrawal"].includes(movementType) || !Number.isFinite(amount) || amount<=0 || !reason?.trim()) {
@@ -1215,7 +1338,9 @@ export function openDatabase(filename: string) {
           const mov=db.prepare("SELECT movement_type,COALESCE(SUM(amount),0) AS total FROM cash_movements WHERE session_id=? GROUP BY movement_type").all(session.id) as any[];
           const supply=mov.find(m=>m.movement_type==="supply")?.total||0;
           const withdrawal=mov.find(m=>m.movement_type==="withdrawal")?.total||0;
-          if(session.opening_amount+summary+supply-withdrawal<amount) throw new Error("Saldo de caixa insuficiente para essa sangria.");
+          const availableCents = Math.round((session.opening_amount + summary + supply - withdrawal) * 100);
+          const reqCents = Math.round(amount * 100);
+          if(availableCents < reqCents) throw new Error("Saldo de caixa insuficiente para essa sangria.");
         }
         db.prepare("INSERT INTO cash_movements (id,session_id,movement_type,amount,reason,operator_id,operator_name) VALUES (?,?,?,?,?,?,?)")
           .run(randomUUID(),session.id,movementType,Math.round(amount*100)/100,reason.trim(),operator.id,operator.name);
@@ -1261,7 +1386,7 @@ export function openDatabase(filename: string) {
         !input.method?.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate)) {
         throw new Error("Informe valor, forma e data válidos para o pagamento.");
       }
-      const paymentDateValue=new Date(`${input.paymentDate}T00:00:00`);
+      const paymentDateValue=new Date(`${input.paymentDate}T00:00:00Z`);
       if(Number.isNaN(paymentDateValue.getTime()) || paymentDateValue.toISOString().slice(0,10)!==input.paymentDate) {
         throw new Error("Informe uma data de pagamento válida.");
       }
@@ -1272,11 +1397,12 @@ export function openDatabase(filename: string) {
         const amount=Math.round(input.amount*100)/100;
         if(amount<=0) throw new Error("O valor do pagamento precisa ser de pelo menos R$ 0,01.");
         if(amount>balance+0.001) throw new Error("O pagamento não pode ser maior que o saldo desta parcela.");
+        const paymentId = randomUUID();
         db.prepare(`INSERT INTO installment_payments (id,installment_id,payable_id,amount,method,payment_date,operator_id,operator_name)
-          VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(),input.installmentId,installment.payable_id,amount,input.method.trim(),input.paymentDate,operator.id,operator.name);
-        // Keep the legacy payment ledger populated for the existing financial overview.
-        db.prepare(`INSERT INTO payable_payments (id,payable_id,amount,method,payment_date,operator_id,operator_name)
-          VALUES (?,?,?,?,?,?,?)`).run(randomUUID(),installment.payable_id,amount,input.method.trim(),input.paymentDate,operator.id,operator.name);
+          VALUES (?,?,?,?,?,?,?,?)`).run(paymentId,input.installmentId,installment.payable_id,amount,input.method.trim(),input.paymentDate,operator.id,operator.name);
+        // Mirror with the SAME UUID so startup migration never duplicates this row
+        db.prepare(`INSERT OR IGNORE INTO payable_payments (id,payable_id,amount,method,payment_date,operator_id,operator_name)
+          VALUES (?,?,?,?,?,?,?)`).run(paymentId,installment.payable_id,amount,input.method.trim(),input.paymentDate,operator.id,operator.name);
         const installmentPaid=Math.round((Number(installment.paid_amount)+amount)*100)/100;
         const installmentStatus=installmentPaid>=Number(installment.total_amount)-0.001?"paid":"partial";
         db.prepare("UPDATE payable_installments SET paid_amount=?,status=? WHERE id=?").run(installmentPaid,installmentStatus,input.installmentId);
@@ -1293,7 +1419,7 @@ export function openDatabase(filename: string) {
     },
     inventoryInsights: (asOfDate:string) => {
       if(!/^\d{4}-\d{2}-\d{2}$/.test(asOfDate)) throw new Error("Data de referência inválida.");
-      const parsed=new Date(`${asOfDate}T00:00:00`);
+      const parsed=new Date(`${asOfDate}T00:00:00Z`);
       if(Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0,10)!==asOfDate) throw new Error("Data de referência inválida.");
       const rows=db.prepare(`SELECT p.id,p.name,p.sku,p.category,p.stock,p.cost,p.price,
         COALESCE(s.sold_30,0) AS sold_30,s.last_sale_date,
@@ -1303,9 +1429,9 @@ export function openDatabase(filename: string) {
         ph.last_purchase_date,ph.last_supplier,ph.last_supplier_cost,ph.min_supplier_cost,ph.max_supplier_cost
         FROM products p
         LEFT JOIN (
-          SELECT si.product_id,SUM(si.quantity) AS sold_30,MAX(date(sa.created_at)) AS last_sale_date
+          SELECT si.product_id,SUM(si.quantity) AS sold_30,MAX(date(sa.created_at,'localtime')) AS last_sale_date
           FROM sale_items si JOIN sales sa ON sa.id=si.sale_id
-          WHERE sa.status='completed' AND date(sa.created_at) BETWEEN date(?,'-29 day') AND ?
+          WHERE sa.status='completed' AND date(sa.created_at,'localtime') BETWEEN date(?,'-29 day') AND ?
           GROUP BY si.product_id
         ) s ON s.product_id=p.id
         LEFT JOIN (
@@ -1343,7 +1469,7 @@ export function openDatabase(filename: string) {
         throw new Error("Período do relatório inválido.");
       }
       const totals = db.prepare(`SELECT COUNT(*) AS sales_count, COALESCE(SUM(total),0) AS revenue
-        FROM sales WHERE status='completed' AND date(created_at) BETWEEN ? AND ?`).get(fromDate,toDate) as any;
+        FROM sales WHERE status='completed' AND date(created_at,'localtime') BETWEEN ? AND ?`).get(fromDate,toDate) as any;
       const items = db.prepare(`SELECT COALESCE(SUM(si.quantity),0) AS units,
         COALESCE(SUM(CASE WHEN si.unit_cost IS NOT NULL THEN si.quantity ELSE 0 END),0) AS units_with_cost,
         COALESCE(SUM(CASE WHEN si.unit_cost IS NULL THEN si.quantity ELSE 0 END),0) AS units_without_cost,
@@ -1351,7 +1477,7 @@ export function openDatabase(filename: string) {
         COALESCE(SUM(CASE WHEN si.unit_cost IS NOT NULL THEN si.quantity * si.unit_cost ELSE 0 END),0) AS historical_cost,
         COALESCE(SUM(CASE WHEN si.unit_cost IS NOT NULL THEN si.line_total - si.quantity * si.unit_cost ELSE 0 END),0) AS historical_profit
         FROM sale_items si JOIN sales s ON s.id=si.sale_id
-        WHERE s.status='completed' AND date(s.created_at) BETWEEN ? AND ?`).get(fromDate,toDate) as any;
+        WHERE s.status='completed' AND date(s.created_at,'localtime') BETWEEN ? AND ?`).get(fromDate,toDate) as any;
       const topProducts = db.prepare(`SELECT si.product_id, p.name, p.sku,
         SUM(si.quantity) AS quantity, SUM(si.line_total) AS revenue,
         SUM(CASE WHEN si.unit_cost IS NOT NULL THEN si.quantity * si.unit_cost ELSE 0 END) AS historical_cost,
@@ -1359,7 +1485,7 @@ export function openDatabase(filename: string) {
         SUM(CASE WHEN si.unit_cost IS NOT NULL THEN si.quantity ELSE 0 END) AS units_with_cost,
         SUM(CASE WHEN si.unit_cost IS NULL THEN si.quantity ELSE 0 END) AS units_without_cost
         FROM sale_items si JOIN sales s ON s.id=si.sale_id JOIN products p ON p.id=si.product_id
-        WHERE s.status='completed' AND date(s.created_at) BETWEEN ? AND ?
+        WHERE s.status='completed' AND date(s.created_at,'localtime') BETWEEN ? AND ?
         GROUP BY si.product_id,p.name,p.sku ORDER BY quantity DESC,revenue DESC LIMIT 10`).all(fromDate,toDate).map((row:any)=>({
           ...row,
           historical_cost:Math.round(Number(row.historical_cost||0)*100)/100,
@@ -1367,12 +1493,12 @@ export function openDatabase(filename: string) {
           historical_margin: Number(row.revenue)>0 && Number(row.units_without_cost)===0
             ? Math.round(Number(row.historical_profit)/Number(row.revenue)*10000)/100 : null
         }));
-      const daily = db.prepare(`SELECT date(created_at) AS day, COUNT(*) AS sales_count,
+      const daily = db.prepare(`SELECT date(created_at,'localtime') AS day, COUNT(*) AS sales_count,
         SUM(total) AS revenue FROM sales WHERE status='completed'
-        AND date(created_at) BETWEEN ? AND ? GROUP BY date(created_at) ORDER BY day`).all(fromDate,toDate);
+        AND date(created_at,'localtime') BETWEEN ? AND ? GROUP BY date(created_at,'localtime') ORDER BY day`).all(fromDate,toDate);
       const methods = db.prepare(`SELECT sp.method, SUM(sp.amount) AS total FROM sale_payments sp
         JOIN sales s ON s.id=sp.sale_id WHERE s.status='completed'
-        AND date(s.created_at) BETWEEN ? AND ? GROUP BY sp.method ORDER BY total DESC`).all(fromDate,toDate);
+        AND date(s.created_at,'localtime') BETWEEN ? AND ? GROUP BY sp.method ORDER BY total DESC`).all(fromDate,toDate);
       const settings = db.prepare("SELECT low_stock_threshold FROM store_settings WHERE id='default'").get() as {low_stock_threshold?:number}|undefined;
       const lowStockThreshold = Number(settings?.low_stock_threshold ?? 5);
       const lowStock = db.prepare(`SELECT id,name,sku,stock,cost,price FROM products
@@ -1464,14 +1590,67 @@ export function openDatabase(filename: string) {
       const res = db.prepare("UPDATE sync_outbox SET status='pending',attempt_count=0,next_attempt_at=datetime('now'),last_error=NULL WHERE status='failed'").run();
       return { requeued: res.changes };
     },
+    applyRemoteSyncEvent: (entityType: string, entityId: string, data: Record<string, any>) => {
+      if (!entityId || !data || typeof data !== "object") return false;
+      if (entityType === "product") {
+        const name = String(data.name || "").trim();
+        const sku = String(data.sku || "").trim();
+        if (!name || !sku) return false;
+        const price = Number(data.price);
+        if (!Number.isFinite(price) || price < 0) return false;
+        const existing = db.prepare("SELECT id FROM products WHERE id=? OR sku=?").get(entityId, sku) as { id: string } | undefined;
+        if (existing) {
+          db.prepare(`UPDATE products SET name=?, category=?, price=?, cost=?, barcode=?, active=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+            .run(
+              name,
+              String(data.category || "Geral"),
+              Math.round(price * 100) / 100,
+              Number.isFinite(Number(data.cost)) ? Math.round(Number(data.cost) * 100) / 100 : 0,
+              data.barcode ? String(data.barcode) : null,
+              data.active === false || data.active === 0 ? 0 : 1,
+              existing.id
+            );
+        } else {
+          db.prepare(`INSERT INTO products (id, name, sku, barcode, category, price, cost, stock, min_stock, active)
+            VALUES (?,?,?,?,?,?,?,?,?,?)`)
+            .run(
+              entityId,
+              name,
+              sku,
+              data.barcode ? String(data.barcode) : null,
+              String(data.category || "Geral"),
+              Math.round(price * 100) / 100,
+              Number.isFinite(Number(data.cost)) ? Math.round(Number(data.cost) * 100) / 100 : 0,
+              Number.isFinite(Number(data.stock)) ? Number(data.stock) : 0,
+              Number.isFinite(Number(data.min_stock)) ? Number(data.min_stock) : 5,
+              data.active === false || data.active === 0 ? 0 : 1
+            );
+        }
+        return true;
+      }
+      if (entityType === "customer") {
+        const name = String(data.name || "").trim();
+        if (!name) return false;
+        const existing = db.prepare("SELECT id FROM customers WHERE id=?").get(entityId) as { id: string } | undefined;
+        if (existing) {
+          db.prepare(`UPDATE customers SET name=?, document=?, phone=?, email=? WHERE id=?`)
+            .run(name, data.document ? String(data.document) : null, data.phone ? String(data.phone) : null, data.email ? String(data.email) : null, existing.id);
+        } else {
+          db.prepare(`INSERT INTO customers (id, name, document, phone, email) VALUES (?,?,?,?,?)`)
+            .run(entityId, name, data.document ? String(data.document) : null, data.phone ? String(data.phone) : null, data.email ? String(data.email) : null);
+        }
+        return true;
+      }
+      return false;
+    },
     financialOverview: (fromDate:string,toDate:string) => {
       if(!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate) || fromDate>toDate) {
         throw new Error("Período financeiro inválido.");
       }
-      const income=db.prepare(`SELECT date(s.created_at) AS day, SUM(sp.amount) AS amount
+      const income=db.prepare(`SELECT date(s.created_at,'localtime') AS day, SUM(sp.amount) AS amount
         FROM sale_payments sp JOIN sales s ON s.id=sp.sale_id
-        WHERE s.status='completed' AND date(s.created_at) BETWEEN ? AND ?
-        GROUP BY date(s.created_at)`).all(fromDate,toDate) as Array<{day:string;amount:number}>;
+        WHERE s.status='completed' AND sp.method != 'Crediário' AND date(s.created_at,'localtime') BETWEEN ? AND ?
+        GROUP BY date(s.created_at,'localtime')`).all(fromDate,toDate) as Array<{day:string;amount:number}>;
       const expenses=db.prepare(`SELECT payment_date AS day, SUM(amount) AS amount
         FROM payable_payments WHERE payment_date BETWEEN ? AND ?
         GROUP BY payment_date`).all(fromDate,toDate) as Array<{day:string;amount:number}>;

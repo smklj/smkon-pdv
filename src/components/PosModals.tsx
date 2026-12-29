@@ -1,10 +1,24 @@
-import { useEffect, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent, MouseEvent } from "react";
 import { X, Printer, Clock, CheckCircle2, QrCode, Copy, PauseCircle, Play, Trash2, RefreshCw, CreditCard, FileCheck2 } from "lucide-react";
 import type { AuditLogEntry, Customer, FiscalDocument, HeldSale, Product, Sale, SaleItem, SalePayment, Supplier } from "../types";
+import { fromCents, toCents } from "../utils/money";
+import { ModalBackdrop } from "./ModalBackdrop";
 
 export const money = (v: number) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-export const dateTime = (v: string) => new Date(v.replace(" ", "T") + "Z").toLocaleString("pt-BR");
+export const dateTime = (v: string) => {
+  if (!v) return "—";
+  const s = String(v).trim();
+  const iso = /[zZ]|[+-]\d{2}:\d{2}$/.test(s) ? s : s.replace(" ", "T") + "Z";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? s : d.toLocaleString("pt-BR");
+};
+export const dateBr = (v: string) => {
+  if (!v) return "—";
+  const m = String(v).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : v;
+};
+const escHtml = (s: string) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c] || c));
 
 export function CustomerModal({
   initial,
@@ -15,57 +29,71 @@ export function CustomerModal({
   onClose: () => void;
   onSaved: (customer: Customer) => void;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const data = new FormData(e.currentTarget);
-    const saved = await window.smkon.saveCustomer({
-      id: initial?.id,
-      name: String(data.get("name") || ""),
-      document: String(data.get("document") || ""),
-      phone: String(data.get("phone") || ""),
-      email: String(data.get("email") || ""),
-      credit_limit: Number(String(data.get("credit_limit") || "0").replace(",", ".")) || 0
-    });
-    onSaved(saved);
+    const name = String(data.get("name") || "").trim();
+    if (!name) { setError("Informe o nome do cliente."); return; }
+    const creditLimit = fromCents(toCents(String(data.get("credit_limit") || "0")));
+    setBusy(true); setError("");
+    try {
+      const saved = await window.smkon.saveCustomer({
+        id: initial?.id,
+        name,
+        document: String(data.get("document") || "").trim(),
+        phone: String(data.get("phone") || "").trim(),
+        email: String(data.get("email") || "").trim(),
+        credit_limit: creditLimit
+      });
+      onSaved(saved);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível salvar o cliente.");
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { if (!busy) onClose(); }}>
       <form className="modal business-modal" onSubmit={handleSubmit}>
         <div className="modal-head">
           <div>
             <h2>{initial ? "Editar cliente" : "Novo cliente"}</h2>
             <p>Cadastre os dados do cliente para vincular às vendas e comprovantes.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X /></button>
         </div>
         <label>
           Nome completo
-          <input name="name" required autoFocus maxLength={120} defaultValue={initial?.name || ""} placeholder="Ex.: Maria Oliveira" />
+          <input name="name" required autoFocus maxLength={120} defaultValue={initial?.name || ""} placeholder="Ex.: Maria Oliveira" disabled={busy} />
         </label>
         <div className="form-grid">
           <label>
             CPF / CNPJ
-            <input name="document" maxLength={18} defaultValue={initial?.document || ""} placeholder="000.000.000-00" />
+            <input name="document" maxLength={18} defaultValue={initial?.document || ""} placeholder="000.000.000-00" disabled={busy} />
           </label>
           <label>
             Telefone / WhatsApp
-            <input name="phone" maxLength={24} defaultValue={initial?.phone || ""} placeholder="(11) 99999-9999" />
+            <input name="phone" maxLength={24} defaultValue={initial?.phone || ""} placeholder="(11) 99999-9999" disabled={busy} />
           </label>
           <label>
             E-mail
-            <input name="email" type="email" maxLength={160} defaultValue={initial?.email || ""} placeholder="cliente@email.com" />
+            <input name="email" type="email" maxLength={160} defaultValue={initial?.email || ""} placeholder="cliente@email.com" disabled={busy} />
           </label>
           <label>
             Limite de Crediário / Fiado (R$)
-            <input name="credit_limit" type="number" min="0" step="0.01" defaultValue={initial?.credit_limit || 0} placeholder="0 = sem limite" />
+            <input name="credit_limit" type="number" min="0" step="0.01" defaultValue={initial?.credit_limit || 0} placeholder="0 = sem limite" disabled={busy} />
           </label>
         </div>
+        {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
-          <button className="primary" type="submit">Salvar cliente</button>
+          <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit" disabled={busy}>{busy ? "Salvando..." : "Salvar cliente"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -78,27 +106,42 @@ export function StockAdjustModal({
   onClose: () => void;
   onConfirm: (type: "entry" | "exit" | "adjustment", qty: number, reason: string) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const data = new FormData(e.currentTarget);
     const type = String(data.get("type")) as "entry" | "exit" | "adjustment";
     const qty = Number(String(data.get("qty") || "").replace(",", "."));
-    const reason = String(data.get("reason") || "");
-    await onConfirm(type, qty, reason);
+    const reason = String(data.get("reason") || "").trim();
+    if (!Number.isFinite(qty) || qty < 0 || (type !== "adjustment" && qty <= 0)) {
+      setError("Informe uma quantidade válida maior que zero.");
+      return;
+    }
+    if (!reason) { setError("Informe o motivo da movimentação."); return; }
+    setBusy(true); setError("");
+    try {
+      await onConfirm(type, qty, reason);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível movimentar o estoque.");
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { if (!busy) onClose(); }}>
       <form className="modal small-modal" onSubmit={handleSubmit}>
         <div className="modal-head">
           <div>
             <h2>Movimentar estoque</h2>
             <p>{product.name} · Saldo atual: <strong>{product.stock}</strong></p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X /></button>
         </div>
         <label>
           Tipo de movimentação
-          <select name="type" defaultValue="entry">
+          <select name="type" defaultValue="entry" disabled={busy}>
             <option value="entry">Entrada (somar ao saldo)</option>
             <option value="exit">Saída / perda (subtrair do saldo)</option>
             <option value="adjustment">Ajuste de inventário (define novo saldo)</option>
@@ -106,18 +149,19 @@ export function StockAdjustModal({
         </label>
         <label>
           Quantidade / novo saldo
-          <input name="qty" required autoFocus type="number" min="0" step="0.001" defaultValue="1" />
+          <input name="qty" required autoFocus type="number" min="0" step="0.001" defaultValue="1" disabled={busy} />
         </label>
         <label>
           Motivo obrigatório
-          <input name="reason" required maxLength={160} placeholder="Ex.: Contagem física, reposição manual, avaria" />
+          <input name="reason" required maxLength={160} placeholder="Ex.: Contagem física, reposição manual, avaria" disabled={busy} />
         </label>
+        {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
-          <button className="primary" type="submit">Confirmar movimentação</button>
+          <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit" disabled={busy}>{busy ? "Registrando..." : "Confirmar movimentação"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -128,45 +172,58 @@ export function CashMovementModal({
   onClose: () => void;
   onConfirm: (type: "supply" | "withdrawal", amount: number, reason: string) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const data = new FormData(e.currentTarget);
     const type = String(data.get("type")) as "supply" | "withdrawal";
-    const amount = Number(String(data.get("amount") || "").replace(",", "."));
-    const reason = String(data.get("reason") || "");
-    await onConfirm(type, amount, reason);
+    const amountCents = toCents(String(data.get("amount") || ""));
+    const reason = String(data.get("reason") || "").trim();
+    if (amountCents <= 0) { setError("Informe um valor maior que zero."); return; }
+    if (!reason) { setError("Informe o motivo da movimentação."); return; }
+    setBusy(true); setError("");
+    try {
+      await onConfirm(type, fromCents(amountCents), reason);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível registrar a movimentação.");
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { if (!busy) onClose(); }}>
       <form className="modal small-modal" onSubmit={handleSubmit}>
         <div className="modal-head">
           <div>
             <h2>Movimentação de caixa</h2>
             <p>Registre suprimentos (entradas) ou sangrias (retiradas) do caixa aberto.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X /></button>
         </div>
         <label>
           Operação
-          <select name="type" defaultValue="withdrawal">
+          <select name="type" defaultValue="withdrawal" disabled={busy}>
             <option value="withdrawal">Sangria (retirada de dinheiro)</option>
             <option value="supply">Suprimento (reforço de troco)</option>
           </select>
         </label>
         <label>
           Valor (R$)
-          <input name="amount" required autoFocus type="number" min="0.01" step="0.01" placeholder="0,00" />
+          <input name="amount" required autoFocus type="number" min="0.01" step="0.01" placeholder="0,00" disabled={busy} />
         </label>
         <label>
           Motivo obrigatório
-          <input name="reason" required maxLength={160} placeholder="Ex.: Pagamento motoboy, reforço de moedas" />
+          <input name="reason" required maxLength={160} placeholder="Ex.: Pagamento motoboy, reforço de moedas" disabled={busy} />
         </label>
+        {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
-          <button className="primary" type="submit">Registrar</button>
+          <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit" disabled={busy}>{busy ? "Registrando..." : "Registrar"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -179,31 +236,44 @@ export function CancelSaleModal({
   onClose: () => void;
   onConfirm: (reason: string) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const data = new FormData(e.currentTarget);
-    await onConfirm(String(data.get("reason") || ""));
+    const reason = String(data.get("reason") || "").trim();
+    if (!reason) { setError("Informe o motivo do cancelamento."); return; }
+    setBusy(true); setError("");
+    try {
+      await onConfirm(reason);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível cancelar a venda.");
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { if (!busy) onClose(); }}>
       <form className="modal small-modal" onSubmit={handleSubmit}>
         <div className="modal-head">
           <div>
             <h2>Cancelar venda #{sale.number}</h2>
             <p>Total {money(sale.total)} · O estoque dos itens será estornado automaticamente.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X /></button>
         </div>
         <label>
           Motivo do cancelamento
-          <input name="reason" required autoFocus maxLength={200} placeholder="Ex.: Desistência do cliente, erro no lançamento" />
+          <input name="reason" required autoFocus maxLength={200} placeholder="Ex.: Desistência do cliente, erro no lançamento" disabled={busy} />
         </label>
+        {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="secondary" onClick={onClose}>Voltar</button>
-          <button className="primary danger-btn" type="submit">Confirmar cancelamento</button>
+          <button type="button" className="secondary" disabled={busy} onClick={onClose}>Voltar</button>
+          <button className="primary danger-btn" type="submit" disabled={busy}>{busy ? "Cancelando..." : "Confirmar cancelamento"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -218,14 +288,14 @@ export function SaleDetailModal({
 }) {
   const { sale, items, payments } = details;
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal purchase-modal">
         <div className="modal-head">
           <div>
             <h2>Venda #{sale.number}</h2>
             <p>{dateTime(sale.created_at)} · Operador: {sale.operator_name || "—"}{sale.customer_name ? ` · Cliente: ${sale.customer_name}` : ""}</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X /></button>
         </div>
         <div className="detail-badges">
           <span className={`pill ${sale.status === "completed" ? "pill-ok" : "pill-warn"}`}>
@@ -305,7 +375,7 @@ export function SaleDetailModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -319,14 +389,14 @@ export function PurchaseDetailModal({
   onClose: () => void;
 }) {
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal business-modal">
         <div className="modal-head">
           <div>
             <h2>Compra #{purchase.number}</h2>
             <p>{purchase.supplier_name} · {dateTime(purchase.created_at)} · {purchase.operator_name || "—"}</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X /></button>
         </div>
         <div className="table-wrap detail-table">
           <table>
@@ -346,7 +416,7 @@ export function PurchaseDetailModal({
         <div className="purchase-total"><span>Total da entrada</span><b>{money(purchase.total)}</b></div>
         <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -360,14 +430,14 @@ export function PayablePaymentsModal({
   onClose: () => void;
 }) {
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal business-modal">
         <div className="modal-head">
           <div>
             <h2>Histórico de pagamentos</h2>
             <p>Compra #{target.purchase_number} · Parcela {target.installment_number} · {target.supplier_name}</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X /></button>
         </div>
         {payments.length === 0 ? (
           <div className="empty"><Clock size={22} /><span>Nenhum pagamento registrado para esta parcela.</span></div>
@@ -378,7 +448,7 @@ export function PayablePaymentsModal({
               <tbody>
                 {payments.map((p) => (
                   <tr key={p.id}>
-                    <td>{p.payment_date}</td>
+                    <td>{/^\d{4}-\d{2}-\d{2}$/.test(p.payment_date) ? dateBr(p.payment_date) : dateTime(p.payment_date)}</td>
                     <td>{p.method}</td>
                     <td>{p.operator_name || "—"}</td>
                     <td className="right strong">{money(p.amount)}</td>
@@ -390,7 +460,7 @@ export function PayablePaymentsModal({
         )}
         <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -406,14 +476,14 @@ export function HeldSalesModal({
   onDelete: (id: string) => void;
 }) {
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal business-modal">
         <div className="modal-head">
           <div>
             <h2>Vendas em espera</h2>
             <p>Retome um atendimento pausado ou remova carrinhos antigos.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X /></button>
         </div>
         {heldSales.length === 0 ? (
           <div className="empty"><PauseCircle size={24} /><span>Nenhuma venda pausada no momento.</span></div>
@@ -442,7 +512,7 @@ export function HeldSalesModal({
         )}
         <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -461,36 +531,50 @@ export function PixQrModal({
 }) {
   const [pollStatus, setPollStatus] = useState<"pending" | "approved" | "cancelled" | "expired">("pending");
   const [pollError, setPollError] = useState("");
+  const onDynamicApprovedRef = useRef(onDynamicApproved);
+  onDynamicApprovedRef.current = onDynamicApproved;
 
   useEffect(() => {
     if (qr.mode !== "dynamic" || !qr.chargeId) return;
     let active = true;
+    let inFlight = false;
+    let done = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
     const check = async () => {
+      if (inFlight || done) return;
+      inFlight = true;
       try {
         const res = await window.smkon.checkDynamicPixStatus(qr.chargeId!);
         if (!active) return;
         setPollError("");
         setPollStatus(res.status);
         if (res.status === "approved") {
-          onDynamicApproved?.(qr.chargeId!, qr.provider);
+          done = true;
+          if (timer) clearInterval(timer);
+          onDynamicApprovedRef.current?.(qr.chargeId!, qr.provider);
+        } else if (res.status === "cancelled" || res.status === "expired") {
+          done = true;
+          if (timer) clearInterval(timer);
         }
       } catch (e) {
         if (active) setPollError(e instanceof Error ? e.message : "Erro ao consultar banco.");
+      } finally {
+        inFlight = false;
       }
     };
-    const timer = setInterval(check, 3000);
-    return () => { active = false; clearInterval(timer); };
+    timer = setInterval(check, 3000);
+    return () => { active = false; if (timer) clearInterval(timer); };
   }, [qr.mode, qr.chargeId, qr.provider]);
 
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal small-modal pix-modal">
         <div className="modal-head">
           <div>
             <h2>{qr.mode === "dynamic" ? `PIX Dinâmico (${qr.provider})` : "Pagamento via PIX"}</h2>
             <p>{qr.mode === "dynamic" ? "Aguardando confirmação automática do banco..." : "Mostre o QR Code ao cliente para pagamento exato."}</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X /></button>
         </div>
         <div className="pix-amount">{money(amount)}</div>
         <div className="pix-qr-box" dangerouslySetInnerHTML={{ __html: qr.svg }} />
@@ -514,7 +598,7 @@ export function PixQrModal({
           <button type="button" className="primary" onClick={onClose}>{qr.mode === "dynamic" ? "Fechar" : "Concluir"}</button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -533,44 +617,76 @@ export function PointOrderModal({
 }) {
   const [statusText, setStatusText] = useState("Aguardando pagamento na maquininha Point...");
   const [errorText, setErrorText] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+  const finishedRef = useRef(false);
+  const onApprovedRef = useRef(onApproved);
+  onApprovedRef.current = onApproved;
 
   useEffect(() => {
     let active = true;
-    const timer = setInterval(async () => {
+    let inFlight = false;
+    let done = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const check = async () => {
+      if (inFlight || done) return;
+      inFlight = true;
       try {
         const res = await window.smkon.checkPointOrder(order.orderId);
         if (!active) return;
         if (res.status === "approved") {
+          done = true;
+          finishedRef.current = true;
+          if (timer) clearInterval(timer);
           setStatusText("Pagamento aprovado na maquininha!");
-          onApproved(order.orderId, res.nsu);
+          onApprovedRef.current(order.orderId, res.nsu);
         } else if (res.status === "cancelled") {
+          done = true;
+          finishedRef.current = true;
+          if (timer) clearInterval(timer);
           setErrorText(`Operação não concluída (${res.rawStatus}).`);
         } else {
           setStatusText(`Aguardando cliente na Point (${res.rawStatus})...`);
         }
       } catch (e) {
         if (active) setErrorText(e instanceof Error ? e.message : "Erro ao consultar terminal Point.");
+      } finally {
+        inFlight = false;
       }
-    }, 2500);
-    return () => { active = false; clearInterval(timer); };
+    };
+    timer = setInterval(check, 2500);
+    return () => { active = false; if (timer) clearInterval(timer); };
   }, [order.orderId]);
 
+  const handleCancel = async () => {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      // Se o pedido ainda está pendente, tenta cancela-lo na Point antes de fechar o modal.
+      if (!finishedRef.current) {
+        await window.smkon.cancelPointOrder(order.orderId).catch(() => {});
+      }
+    } finally {
+      setCancelling(false);
+      onClose();
+    }
+  };
+
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { void handleCancel(); }}>
       <div className="modal small-modal pix-modal">
         <div className="modal-head">
           <div>
             <h2>Maquininha Point SmartPOS</h2>
             <p>{method} · Pedido {order.orderId}</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={cancelling} onClick={() => { void handleCancel(); }}><X /></button>
         </div>
         <div className="pix-amount">{money(amount)}</div>
         <div className="pix-key-note"><CreditCard size={16} /> <span>{statusText}</span></div>
-        {errorText && <div className="form-error">{errorText}</div>}
-        <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar espera</button></div>
+        {errorText && <div className="form-error" role="alert">{errorText}</div>}
+        <div className="modal-actions"><button type="button" className="secondary" disabled={cancelling} onClick={() => { void handleCancel(); }}>{cancelling ? "Cancelando..." : "Cancelar espera"}</button></div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -593,6 +709,31 @@ export function SaleSuccessModal({
   onClose: () => void;
   onPrint: () => void;
 }) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      // Preserva a ativação por teclado de botões de ação (ex.: Emitir NFC-e) quando focados.
+      const focusedButton = target?.closest?.("button");
+      if (focusedButton && focusedButton !== closeButtonRef.current) return;
+      e.preventDefault();
+      onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const blurOnClick = (e: MouseEvent<HTMLButtonElement>) => {
+    // Após clicar com o mouse, devolve o foco ao fluxo para que Enter feche a venda.
+    e.currentTarget.blur();
+  };
+
   const shareWhatsAppReceipt = () => {
     const msg = [
       `*${storeName || "SMKON PDV"}*`,
@@ -601,22 +742,24 @@ export function SaleSuccessModal({
       Number(result.changeAmount || 0) > 0 ? `Troco: ${money(result.changeAmount || 0)}` : "",
       "Obrigado pela preferência!"
     ].filter(Boolean).join("\n");
-    window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
+    const url = `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    if (window.smkon?.openExternal) window.smkon.openExternal(url).catch(() => {});
+    else window.open(url, "_blank", "noopener,noreferrer");
   };
 
   const printGiftReceipt = () => {
     const win = window.open("", "_blank", "width=340,height=480");
     if (!win) return;
-    win.document.write(`<!doctype html><html><head><title>Vale-Troca #${result.number}</title><style>
+    win.document.write(`<!doctype html><html><head><title>Vale-Troca #${Number(result.number) || 0}</title><style>
       body{font-family:monospace;padding:14px;text-align:center}
       h2{margin:0 0 6px;font-size:16px}
       hr{border:0;border-top:1px dashed #333;margin:10px 0}
       p{margin:4px 0;font-size:12px}
     </style></head><body>
-      <h2>${storeName || "SMKON"}</h2>
+      <h2>${escHtml(storeName || "SMKON")}</h2>
       <p><strong>VALE-TROCA / PRESENTE</strong></p>
       <hr/>
-      <p>Venda: #${result.number}</p>
+      <p>Venda: #${Number(result.number) || 0}</p>
       <p>Data: ${new Date().toLocaleDateString("pt-BR")}</p>
       <p>Sem exibição de valores</p>
       <hr/>
@@ -628,7 +771,7 @@ export function SaleSuccessModal({
   };
 
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal small-modal success-modal">
         <div className="success-icon"><CheckCircle2 size={38} /></div>
         <h2>Venda #{result.number} concluída!</h2>
@@ -648,23 +791,23 @@ export function SaleSuccessModal({
           </div>
         )}
         <div className="modal-actions center-actions" style={{ flexWrap: "wrap" }}>
-          <button type="button" className="secondary" onClick={onPrint}><Printer size={15} /> Recibo</button>
-          <button type="button" className="secondary" onClick={printGiftReceipt}><Printer size={15} /> Vale-Troca</button>
-          <button type="button" className="secondary" onClick={shareWhatsAppReceipt}>WhatsApp</button>
+          <button type="button" className="secondary" onClick={(e) => { blurOnClick(e); onPrint(); }}><Printer size={15} /> Recibo</button>
+          <button type="button" className="secondary" onClick={(e) => { blurOnClick(e); printGiftReceipt(); }}><Printer size={15} /> Vale-Troca</button>
+          <button type="button" className="secondary" onClick={(e) => { blurOnClick(e); shareWhatsAppReceipt(); }}>WhatsApp</button>
           {(!fiscalDoc || fiscalDoc.status === "rejected") && onEmitNfce && (
-            <button type="button" className="secondary" disabled={fiscalBusy} onClick={onEmitNfce}>
+            <button type="button" className="secondary" disabled={fiscalBusy} onClick={(e) => { blurOnClick(e); onEmitNfce(); }}>
               <FileCheck2 size={15} /> {fiscalBusy ? "Emitindo..." : "Emitir NFC-e"}
             </button>
           )}
           {(fiscalDoc?.status === "authorized" || fiscalDoc?.status === "contingency") && onPrintDanfe && (
-            <button type="button" className="secondary" onClick={() => onPrintDanfe(fiscalDoc.id)}>
+            <button type="button" className="secondary" onClick={(e) => { blurOnClick(e); onPrintDanfe(fiscalDoc.id); }}>
               <Printer size={15} /> DANFE NFC-e
             </button>
           )}
-          <button type="button" className="primary" autoFocus onClick={onClose}>Nova venda (Enter)</button>
+          <button ref={closeButtonRef} type="button" className="primary" autoFocus onClick={onClose}>Nova venda (Enter)</button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -676,14 +819,14 @@ export function AuditLogModal({
   onClose: () => void;
 }) {
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={onClose}>
       <div className="modal purchase-modal">
         <div className="modal-head">
           <div>
             <h2>Trilha de auditoria</h2>
             <p>Últimos eventos críticos registrados no banco local.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" onClick={onClose}><X /></button>
         </div>
         <div className="table-wrap detail-table">
           <table>
@@ -703,7 +846,7 @@ export function AuditLogModal({
         </div>
         <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Fechar</button></div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -718,26 +861,33 @@ export function SupplierModal({
   onClose: () => void;
   onSave: (data: { id?: string; name: string; document: string; phone: string; email: string }) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState(false);
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const form = new FormData(e.currentTarget);
-    await onSave({
-      id: initial?.id,
-      name: String(form.get("name") || "").trim(),
-      document: String(form.get("document") || "").trim(),
-      phone: String(form.get("phone") || "").trim(),
-      email: String(form.get("email") || "").trim()
-    });
+    setBusy(true);
+    try {
+      await onSave({
+        id: initial?.id,
+        name: String(form.get("name") || "").trim(),
+        document: String(form.get("document") || "").trim(),
+        phone: String(form.get("phone") || "").trim(),
+        email: String(form.get("email") || "").trim()
+      });
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { if (!busy) onClose(); }}>
       <form className="modal business-modal" onSubmit={handleSubmit}>
         <div className="modal-head">
           <div>
             <h2>{initial ? "Editar fornecedor" : "Novo fornecedor"}</h2>
             <p>Cadastre os dados comerciais para vincular às entradas de mercadorias.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X /></button>
         </div>
         <label>
           Nome / razão social
@@ -748,13 +898,13 @@ export function SupplierModal({
           <label>Telefone<input name="phone" maxLength={24} defaultValue={initial?.phone || ""} placeholder="(11) 00000-0000" /></label>
           <label className="full-field">E-mail<input name="email" type="email" maxLength={160} defaultValue={initial?.email || ""} placeholder="compras@fornecedor.com.br" /></label>
         </div>
-        {error && <div className="form-error">{error}</div>}
+        {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
-          <button className="primary" type="submit">Salvar fornecedor</button>
+          <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit" disabled={busy}>{busy ? "Salvando..." : "Salvar fornecedor"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }
 
@@ -767,34 +917,47 @@ export function HoldPromptModal({
   onClose: () => void;
   onConfirm: (label: string, notes: string) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const form = new FormData(e.currentTarget);
-    await onConfirm(String(form.get("label") || "").trim(), String(form.get("notes") || "").trim());
+    const label = String(form.get("label") || "").trim();
+    if (!label) { setError("Informe uma identificação para o atendimento."); return; }
+    setBusy(true); setError("");
+    try {
+      await onConfirm(label, String(form.get("notes") || "").trim());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível pausar a venda.");
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <div className="modal-backdrop">
+    <ModalBackdrop onClose={() => { if (!busy) onClose(); }}>
       <form className="modal small-modal" onSubmit={handleSubmit}>
         <div className="modal-head">
           <div>
             <h2>Pausar venda atual</h2>
             <p>O carrinho ficará salvo na fila de espera para retomada rápida.</p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}><X /></button>
+          <button type="button" className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X /></button>
         </div>
         <label>
           Identificação do atendimento
-          <input name="label" required autoFocus maxLength={80} defaultValue={defaultLabel} placeholder="Ex.: Cliente balcão, Maria" />
+          <input name="label" required autoFocus maxLength={80} defaultValue={defaultLabel} placeholder="Ex.: Cliente balcão, Maria" disabled={busy} />
         </label>
         <label>
           Observação (opcional)
-          <input name="notes" maxLength={160} placeholder="Ex.: Foi buscar outro tamanho" />
+          <input name="notes" maxLength={160} placeholder="Ex.: Foi buscar outro tamanho" disabled={busy} />
         </label>
+        {error && <div className="form-error" role="alert">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="secondary" onClick={onClose}>Cancelar</button>
-          <button className="primary" type="submit">Colocar em espera</button>
+          <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancelar</button>
+          <button className="primary" type="submit" disabled={busy}>{busy ? "Pausando..." : "Colocar em espera"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }

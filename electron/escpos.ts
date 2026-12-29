@@ -1,20 +1,43 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
 
 export function buildCashDrawerCommand(pin: 0 | 1 = 0): Buffer {
   // Standard ESC/POS drawer kick: ESC p m t1 t2 (m=0 pin 2, m=1 pin 5; t1=25*2ms=50ms, t2=250*2ms=500ms)
   return Buffer.from([0x1b, 0x70, pin === 1 ? 1 : 0, 0x19, 0xfa]);
 }
 
-function toAsciiThermal(text: string): string {
-  return (text || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^\x20-\x7e\r\n]/g, " ");
+// Codepage CP860 (Portuguese) mapping for ESC t 3
+const CP860_MAP: Record<string, number> = {
+  "Ç": 0x80, "ü": 0x81, "é": 0x82, "â": 0x83, "ã": 0x84, "à": 0x85, "Á": 0x86, "ç": 0x87,
+  "ê": 0x88, "Ê": 0x89, "è": 0x8a, "Í": 0x8b, "Ô": 0x8c, "ì": 0x8d, "Ã": 0x8e, "Â": 0x8f,
+  "É": 0x90, "À": 0x91, "È": 0x92, "ô": 0x93, "õ": 0x94, "ò": 0x95, "Ú": 0x96, "ù": 0x97,
+  "Ì": 0x98, "Õ": 0x99, "Ü": 0x9a, "á": 0xa0, "í": 0xa1, "ó": 0xa2, "ú": 0xa3, "ñ": 0xa4,
+  "Ñ": 0xa5, "ª": 0xa6, "º": 0xa7, "Ó": 0x9f
+};
+
+function encodeCp860(text: string): Buffer {
+  const bytes: number[] = [];
+  for (const ch of String(text || "")) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) {
+      bytes.push(code);
+    } else if (ch === "\n" || ch === "\r") {
+      bytes.push(code);
+    } else if (CP860_MAP[ch] !== undefined) {
+      bytes.push(CP860_MAP[ch]);
+    } else {
+      const ascii = ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const c = ascii.charCodeAt(0);
+      bytes.push(c >= 0x20 && c <= 0x7e ? c : 0x20);
+    }
+  }
+  return Buffer.from(bytes);
 }
 
 function padLine(left: string, right: string, cols: number): string {
-  const l = toAsciiThermal(left);
-  const r = toAsciiThermal(right);
+  const l = String(left || "");
+  const r = String(right || "");
   if (l.length + r.length + 1 <= cols) {
     return l + " ".repeat(cols - l.length - r.length) + r;
   }
@@ -22,10 +45,26 @@ function padLine(left: string, right: string, cols: number): string {
   return l.slice(0, maxLeft) + " " + r;
 }
 
-function centerLine(text: string, cols: number): string {
-  const clean = toAsciiThermal(text).slice(0, cols);
-  const leftPad = Math.max(0, Math.floor((cols - clean.length) / 2));
-  return " ".repeat(leftPad) + clean;
+/**
+ * Native ESC/POS QR Code (GS ( k — Model 2, ECC M).
+ */
+export function buildEscPosQrCode(data: string, moduleSize = 4): Buffer {
+  const payload = Buffer.from(String(data || ""), "utf8");
+  if (!payload.length) return Buffer.alloc(0);
+  const storeLen = payload.length + 3;
+  const pL = storeLen & 0xff;
+  const pH = (storeLen >> 8) & 0xff;
+  const size = Math.max(2, Math.min(8, moduleSize));
+  return Buffer.concat([
+    Buffer.from([0x1b, 0x61, 0x01]), // Center
+    Buffer.from([0x1d, 0x28, 0x6b, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]), // Model 2
+    Buffer.from([0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x43, size]),       // Module size
+    Buffer.from([0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x45, 0x31]),       // Error correction M
+    Buffer.from([0x1d, 0x28, 0x6b, pL, pH, 0x31, 0x50, 0x30]),           // Store data
+    payload,
+    Buffer.from([0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x51, 0x30]),       // Print QR
+    Buffer.from("\n", "ascii")
+  ]);
 }
 
 export function buildEscPosReceiptBuffer(params: {
@@ -40,78 +79,244 @@ export function buildEscPosReceiptBuffer(params: {
   subtotal: number;
   discountAmount: number;
   total: number;
-  payments: Array<{ method: string; amount: number }>;
+  payments: Array<{ method: string; amount: number; cardBrand?: string | null; installments?: number | null; nsu?: string | null }>;
   cashReceived?: number | null;
   changeAmount?: number | null;
+  notes?: string | null;
+  qrCodeData?: string | null;
   footer: string;
   openDrawer?: boolean;
   drawerPin?: 0 | 1;
+  cutMode?: "partial" | "full" | "none";
 }): Buffer {
   const cols = params.paperWidth === 58 ? 32 : 48;
   const sep = "-".repeat(cols);
   const money = (v: number) => `R$ ${Number(v || 0).toFixed(2).replace(".", ",")}`;
   const chunks: Buffer[] = [];
 
-  // Initialize printer (ESC @)
-  chunks.push(Buffer.from([0x1b, 0x40]));
-  // Center + bold + double height for store name
+  // Initialize printer (ESC @) + select Codepage CP860 (Portuguese accents)
+  chunks.push(Buffer.from([0x1b, 0x40, 0x1b, 0x74, 0x03]));
+  // Center + bold + double height for store name (hardware centered — no double manual padding!)
   chunks.push(Buffer.from([0x1b, 0x61, 0x01, 0x1b, 0x45, 0x01, 0x1d, 0x21, 0x01]));
-  chunks.push(Buffer.from(toAsciiThermal(params.storeName) + "\n", "ascii"));
+  chunks.push(encodeCp860(`${params.storeName}\n`));
   chunks.push(Buffer.from([0x1d, 0x21, 0x00, 0x1b, 0x45, 0x00]));
   for (const line of params.storeLines) {
-    if (line.trim()) chunks.push(Buffer.from(centerLine(line, cols) + "\n", "ascii"));
+    if (line.trim()) chunks.push(encodeCp860(`${line.trim().slice(0, cols)}\n`));
   }
-  chunks.push(Buffer.from("COMPROVANTE NAO FISCAL\n", "ascii"));
+  chunks.push(encodeCp860("COMPROVANTE NÃO FISCAL\n"));
   // Align left
   chunks.push(Buffer.from([0x1b, 0x61, 0x00]));
-  chunks.push(Buffer.from(`${sep}\n`, "ascii"));
-  chunks.push(Buffer.from(toAsciiThermal(`Venda: #${params.saleNumber}\n`), "ascii"));
-  chunks.push(Buffer.from(toAsciiThermal(`Data: ${params.saleDate}\n`), "ascii"));
-  chunks.push(Buffer.from(toAsciiThermal(`Operador: ${params.operatorName}\n`), "ascii"));
+  chunks.push(encodeCp860(`${sep}\n`));
+  chunks.push(encodeCp860(`Venda: #${params.saleNumber}\n`));
+  chunks.push(encodeCp860(`Data: ${params.saleDate}\n`));
+  chunks.push(encodeCp860(`Operador: ${params.operatorName}\n`));
   if (params.customerName) {
-    chunks.push(Buffer.from(toAsciiThermal(`Cliente: ${params.customerName}\n`), "ascii"));
+    chunks.push(encodeCp860(`Cliente: ${params.customerName}\n`));
   }
-  chunks.push(Buffer.from(`${sep}\n`, "ascii"));
+  chunks.push(encodeCp860(`${sep}\n`));
 
   for (const item of params.items) {
-    chunks.push(Buffer.from(toAsciiThermal(item.name).slice(0, cols) + "\n", "ascii"));
+    // Wrap long product names instead of hard-truncating
+    const name = String(item.name || "");
+    for (let pos = 0; pos < name.length; pos += cols) {
+      chunks.push(encodeCp860(`${name.slice(pos, pos + cols)}\n`));
+    }
     const qtyDetail = `  ${item.quantity} x ${money(item.unitPrice)}`;
-    chunks.push(Buffer.from(padLine(qtyDetail, money(item.lineTotal), cols) + "\n", "ascii"));
+    chunks.push(encodeCp860(`${padLine(qtyDetail, money(item.lineTotal), cols)}\n`));
     if (Number(item.discountAmount || 0) > 0) {
-      chunks.push(Buffer.from(padLine("  Desconto item", `-${money(item.discountAmount || 0)}`, cols) + "\n", "ascii"));
+      chunks.push(encodeCp860(`${padLine("  Desconto item", `-${money(item.discountAmount || 0)}`, cols)}\n`));
     }
   }
 
-  chunks.push(Buffer.from(`${sep}\n`, "ascii"));
+  chunks.push(encodeCp860(`${sep}\n`));
   if (params.discountAmount > 0) {
-    chunks.push(Buffer.from(padLine("Subtotal", money(params.subtotal), cols) + "\n", "ascii"));
-    chunks.push(Buffer.from(padLine("Desconto", `-${money(params.discountAmount)}`, cols) + "\n", "ascii"));
+    chunks.push(encodeCp860(`${padLine("Subtotal", money(params.subtotal), cols)}\n`));
+    chunks.push(encodeCp860(`${padLine("Desconto", `-${money(params.discountAmount)}`, cols)}\n`));
   }
   chunks.push(Buffer.from([0x1b, 0x45, 0x01]));
-  chunks.push(Buffer.from(padLine("TOTAL", money(params.total), cols) + "\n", "ascii"));
+  chunks.push(encodeCp860(`${padLine("TOTAL", money(params.total), cols)}\n`));
   chunks.push(Buffer.from([0x1b, 0x45, 0x00]));
 
   if (params.payments.length) {
-    chunks.push(Buffer.from(`${sep}\nPAGAMENTOS\n`, "ascii"));
+    chunks.push(encodeCp860(`${sep}\nPAGAMENTOS\n`));
     for (const p of params.payments) {
-      chunks.push(Buffer.from(padLine(p.method, money(p.amount), cols) + "\n", "ascii"));
+      const meta = [p.cardBrand, p.installments && p.installments > 1 ? `${p.installments}x` : "", p.nsu ? `NSU:${p.nsu}` : ""].filter(Boolean).join(" ");
+      const label = meta ? `${p.method} (${meta})` : p.method;
+      chunks.push(encodeCp860(`${padLine(label, money(p.amount), cols)}\n`));
     }
   }
   if (params.cashReceived !== null && params.cashReceived !== undefined) {
-    chunks.push(Buffer.from(padLine("Recebido (Dinheiro)", money(params.cashReceived), cols) + "\n", "ascii"));
-    chunks.push(Buffer.from(padLine("Troco", money(params.changeAmount || 0), cols) + "\n", "ascii"));
+    chunks.push(encodeCp860(`${padLine("Recebido (Dinheiro)", money(params.cashReceived), cols)}\n`));
+    chunks.push(encodeCp860(`${padLine("Troco", money(params.changeAmount || 0), cols)}\n`));
+  }
+  if (params.notes) {
+    chunks.push(encodeCp860(`${sep}\nObs.: ${params.notes}\n`));
   }
 
-  chunks.push(Buffer.from(`${sep}\n`, "ascii"));
+  chunks.push(encodeCp860(`${sep}\n`));
+  if (params.qrCodeData) {
+    chunks.push(buildEscPosQrCode(params.qrCodeData, params.paperWidth === 58 ? 3 : 4));
+  }
   chunks.push(Buffer.from([0x1b, 0x61, 0x01]));
-  chunks.push(Buffer.from(toAsciiThermal(params.footer) + "\n\n\n\n", "ascii"));
-  // Partial paper cut (GS V 66 3)
-  chunks.push(Buffer.from([0x1d, 0x56, 0x42, 0x03]));
+  chunks.push(encodeCp860(`${params.footer}\n\n\n`));
+
+  const cut = params.cutMode ?? "partial";
+  if (cut === "full") {
+    chunks.push(Buffer.from([0x1d, 0x56, 0x00]));
+  } else if (cut === "partial") {
+    chunks.push(Buffer.from([0x1d, 0x56, 0x42, 0x03]));
+  }
 
   if (params.openDrawer) {
     chunks.push(buildCashDrawerCommand(params.drawerPin ?? 0));
   }
   return Buffer.concat(chunks);
+}
+
+/**
+ * Native ESC/POS DANFE NFC-e thermal printout with CP860 accents, legal wording,
+ * 44-digit access key, native QR Code (GS ( k), and automatic 2 copies in contingency (tpEmis=9).
+ */
+export function buildEscPosDanfeBuffer(params: {
+  paperWidth: 58 | 80;
+  tradeName: string;
+  cnpj: string;
+  ie: string;
+  address: string;
+  environment: 1 | 2;
+  isContingency: boolean;
+  items: Array<{ sku: string; name: string; quantity: number; unit: string; unitPrice: number; lineTotal: number }>;
+  discountAmount: number;
+  total: number;
+  payments: Array<{ method: string; amount: number }>;
+  changeAmount?: number;
+  nfceNumber: number;
+  serie: number;
+  protocol?: string | null;
+  chave: string;
+  urlChave?: string;
+  qrCodeUrl?: string | null;
+  customerDocument?: string | null;
+  issueDateText: string;
+  cutMode?: "partial" | "full" | "none";
+}): Buffer {
+  const cols = params.paperWidth === 58 ? 32 : 48;
+  const sep = "-".repeat(cols);
+  const money = (v: number) => `R$ ${Number(v || 0).toFixed(2).replace(".", ",")}`;
+  const chaveFmt = String(params.chave || "").replace(/(.{4})/g, "$1 ").trim();
+  const copies = params.isContingency ? 2 : 1;
+  const allCopies: Buffer[] = [];
+
+  for (let copy = 1; copy <= copies; copy++) {
+    const chunks: Buffer[] = [];
+    chunks.push(Buffer.from([0x1b, 0x40, 0x1b, 0x74, 0x03])); // ESC @ + CP860
+    chunks.push(Buffer.from([0x1b, 0x61, 0x01, 0x1b, 0x45, 0x01]));
+    chunks.push(encodeCp860(`${params.tradeName.slice(0, cols)}\n`));
+    chunks.push(Buffer.from([0x1b, 0x45, 0x00]));
+    chunks.push(encodeCp860(`CNPJ: ${params.cnpj}  IE: ${params.ie}\n`));
+    if (params.address) chunks.push(encodeCp860(`${params.address.slice(0, cols)}\n`));
+    chunks.push(encodeCp860("DANFE NFC-e - Documento Auxiliar\n"));
+    chunks.push(encodeCp860("da Nota Fiscal de Consumidor Eletronica\n"));
+    chunks.push(encodeCp860("Nao permite aproveitamento de credito de ICMS\n"));
+    if (params.environment === 2) {
+      chunks.push(Buffer.from([0x1b, 0x45, 0x01]));
+      chunks.push(encodeCp860("EMITIDA EM HOMOLOGACAO - SEM VALOR FISCAL\n"));
+      chunks.push(Buffer.from([0x1b, 0x45, 0x00]));
+    }
+    if (params.isContingency) {
+      chunks.push(Buffer.from([0x1b, 0x45, 0x01]));
+      chunks.push(encodeCp860(`EMITIDA EM CONTINGENCIA (${copy}a VIA)\n`));
+      chunks.push(encodeCp860("Pendente de autorizacao na SEFAZ\n"));
+      chunks.push(Buffer.from([0x1b, 0x45, 0x00]));
+    }
+    chunks.push(Buffer.from([0x1b, 0x61, 0x00]));
+    chunks.push(encodeCp860(`${sep}\n`));
+
+    for (const it of params.items) {
+      const header = `${it.sku} ${it.name}`;
+      for (let pos = 0; pos < header.length; pos += cols) {
+        chunks.push(encodeCp860(`${header.slice(pos, pos + cols)}\n`));
+      }
+      chunks.push(encodeCp860(`${padLine(`  ${it.quantity} ${it.unit} x ${money(it.unitPrice)}`, money(it.lineTotal), cols)}\n`));
+    }
+    chunks.push(encodeCp860(`${sep}\n`));
+    chunks.push(encodeCp860(`${padLine("Qtd. total de itens", String(params.items.length), cols)}\n`));
+    if (params.discountAmount > 0) {
+      chunks.push(encodeCp860(`${padLine("Desconto", `-${money(params.discountAmount)}`, cols)}\n`));
+    }
+    chunks.push(Buffer.from([0x1b, 0x45, 0x01]));
+    chunks.push(encodeCp860(`${padLine("VALOR A PAGAR", money(params.total), cols)}\n`));
+    chunks.push(Buffer.from([0x1b, 0x45, 0x00]));
+    for (const p of params.payments) {
+      chunks.push(encodeCp860(`${padLine(p.method, money(p.amount), cols)}\n`));
+    }
+    if (Number(params.changeAmount || 0) > 0) {
+      chunks.push(encodeCp860(`${padLine("Troco", money(params.changeAmount || 0), cols)}\n`));
+    }
+    chunks.push(encodeCp860(`${sep}\n`));
+    chunks.push(Buffer.from([0x1b, 0x61, 0x01]));
+    if (params.urlChave) {
+      chunks.push(encodeCp860("Consulte pela Chave de Acesso em:\n"));
+      chunks.push(encodeCp860(`${params.urlChave}\n`));
+    }
+    chunks.push(encodeCp860(`${chaveFmt}\n`));
+    chunks.push(encodeCp860(params.customerDocument ? `CONSUMIDOR CPF/CNPJ: ${params.customerDocument}\n` : "CONSUMIDOR NAO IDENTIFICADO\n"));
+    chunks.push(encodeCp860(`NFC-e n ${String(params.nfceNumber).padStart(9, "0")} Serie ${String(params.serie).padStart(3, "0")} ${params.issueDateText}\n`));
+    if (params.protocol) chunks.push(encodeCp860(`Protocolo: ${params.protocol}\n`));
+    if (params.qrCodeUrl) {
+      chunks.push(buildEscPosQrCode(params.qrCodeUrl, params.paperWidth === 58 ? 3 : 4));
+    }
+    chunks.push(encodeCp860("SMKON PDV\n\n\n"));
+    const cut = params.cutMode ?? "partial";
+    if (cut === "full") chunks.push(Buffer.from([0x1d, 0x56, 0x00]));
+    else if (cut === "partial") chunks.push(Buffer.from([0x1d, 0x56, 0x42, 0x03]));
+    allCopies.push(Buffer.concat(chunks));
+  }
+  return Buffer.concat(allCopies);
+}
+
+/**
+ * Send raw bytes to a network Ethernet/Wi-Fi thermal printer (e.g. tcp://192.168.0.100:9100).
+ */
+export function sendRawBytesViaTcp(host: string, port: number, data: Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (err) reject(err);
+      else resolve();
+    };
+    socket.setTimeout(8000);
+    socket.on("timeout", () => done(new Error(`Tempo esgotado conectando à impressora TCP ${host}:${port}.`)));
+    socket.on("error", (err) => done(new Error(`Erro de rede na impressora ${host}:${port}: ${err.message}`)));
+    socket.connect(port, host, () => {
+      socket.write(data, (writeErr) => {
+        if (writeErr) done(writeErr);
+        else socket.end(() => done());
+      });
+    });
+  });
+}
+
+/**
+ * Send raw bytes to a Serial/COM port on Windows (e.g. COM1..COM99).
+ */
+export function sendRawBytesViaSerial(comPort: string, data: Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const clean = comPort.trim().toUpperCase();
+    if (!/^COM\d{1,3}$/.test(clean)) {
+      reject(new Error(`Porta serial inválida: ${comPort}`));
+      return;
+    }
+    const devPath = `\\\\.\\${clean}`;
+    fs.writeFile(devPath, data, (err) => {
+      if (err) reject(new Error(`Falha ao escrever na porta ${clean}: ${err.message}`));
+      else resolve();
+    });
+  });
 }
 
 const WIN_RAW_PRINT_PS = `
@@ -191,12 +396,27 @@ try {
 `;
 
 export function sendRawBytesToWindowsPrinter(printerName: string, data: Buffer): Promise<void> {
-  if (process.platform !== "win32") {
-    return Promise.reject(new Error("Envio RAW ao spooler é suportado apenas no Windows."));
-  }
-  const target = printerName.trim();
+  const target = (printerName || "").trim();
   if (!target) {
     return Promise.reject(new Error("Selecione uma impressora térmica nas Configurações antes de enviar comandos ESC/POS."));
+  }
+
+  // 1. Direct TCP/IP Ethernet/Wi-Fi printer: "tcp://192.168.0.50:9100" or "192.168.0.50:9100"
+  const tcpMatch = target.match(/^(?:tcp:\/\/)?(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/i);
+  if (tcpMatch) {
+    const host = tcpMatch[1];
+    const port = Number(tcpMatch[2] || 9100);
+    return sendRawBytesViaTcp(host, port, data);
+  }
+
+  // 2. Direct Serial/COM printer: "COM1", "COM3", etc.
+  if (/^COM\d{1,3}$/i.test(target)) {
+    return sendRawBytesViaSerial(target, data);
+  }
+
+  // 3. Windows RAW Spooler (USB / Bluetooth / Shared Windows driver)
+  if (process.platform !== "win32") {
+    return Promise.reject(new Error("Envio RAW ao spooler é suportado apenas no Windows (use tcp://IP:9100 em outros sistemas)."));
   }
   const encodedScript = Buffer.from(WIN_RAW_PRINT_PS, "utf16le").toString("base64");
   const payloadBase64 = data.toString("base64");

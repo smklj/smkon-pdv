@@ -64,9 +64,47 @@ export function formatDateBr(value: unknown): string {
   return str;
 }
 
+/**
+ * Campos extras de produto que existem no SQLite (adicionados por ensureLabelSchema / store),
+ * mas ainda não estão declarados em `Product` (src/types.ts). Mantemos a leitura opcional e
+ * com fallback seguro até o tipo compartilhado ser atualizado.
+ */
+type LabelProductData = {
+  id?: string;
+  name?: string;
+  description?: string | null;
+  sku?: string;
+  barcode?: string | null;
+  reference?: string | null;
+  category?: string;
+  brand?: string | null;
+  color?: string | null;
+  size?: string | null;
+  price?: number;
+  promo_price?: number | null;
+  unit?: string;
+  cost?: number;
+  stock?: number;
+  lot_number?: string | null;
+  expiration_date?: string | null;
+};
+
+type LabelStoreData = {
+  store_name?: string;
+  legal_name?: string | null;
+  document?: string | null;
+  phone?: string | null;
+  address?: string | null;
+  city?: string;
+  social?: string | null;
+  social_media?: string | null;
+  instagram?: string | null;
+  website?: string | null;
+};
+
 export function resolveVariableValue(key: string, ctx: LabelVariableContext, format?: string): string {
-  const p = ctx.product || {};
-  const s = ctx.store || {};
+  const p = (ctx.product || {}) as LabelProductData;
+  const s = (ctx.store || {}) as LabelStoreData;
   const st = ctx.stock || {};
   const now = new Date();
 
@@ -88,7 +126,8 @@ export function resolveVariableValue(key: string, ctx: LabelVariableContext, for
       raw = [s.address, s.city].filter(Boolean).join(" · ");
       break;
     case "company.social":
-      raw = s.receipt_footer || "@smkon";
+      // "Receipt footer" é texto de rodapé fiscal e não deve ser usado como redes sociais.
+      raw = s.social || s.social_media || s.instagram || s.website || "";
       break;
     case "product.name":
       raw = p.name || "Produto";
@@ -122,13 +161,15 @@ export function resolveVariableValue(key: string, ctx: LabelVariableContext, for
       break;
     case "product.price":
       return formatMoneyBr(p.price ?? 0);
-    case "product.promo_price":
-      return formatMoneyBr(p.promo_price ?? p.price ?? 0);
+    case "product.promo_price": {
+      const promo = Number(p.promo_price);
+      return formatMoneyBr(Number.isFinite(promo) && promo > 0 ? promo : p.price ?? 0);
+    }
     case "product.unit":
       raw = p.unit || "UN";
       break;
     case "product.cost":
-      if (ctx.userRole && ctx.userRole !== "admin") return "•••";
+      if (ctx.userRole && ctx.userRole !== "admin" && ctx.userRole !== "manager") return "•••";
       return formatMoneyBr(p.cost ?? 0);
     case "stock.received_qty":
       raw = st.received_qty ?? p.stock ?? 0;
@@ -137,14 +178,16 @@ export function resolveVariableValue(key: string, ctx: LabelVariableContext, for
       raw = st.available_qty ?? p.stock ?? 0;
       break;
     case "stock.batch":
-      raw = st.batch || "—";
+      raw = st.batch || p.lot_number || "";
       break;
     case "stock.received_date":
       raw = st.received_date ? formatDateBr(st.received_date) : now.toLocaleDateString("pt-BR");
       break;
-    case "stock.expiry_date":
-      raw = st.expiry_date || p.expiration_date ? formatDateBr(st.expiry_date || p.expiration_date) : "—";
+    case "stock.expiry_date": {
+      const expiry = st.expiry_date || p.expiration_date || "";
+      raw = expiry ? formatDateBr(expiry) : "—";
       break;
+    }
     case "stock.variant_id":
       raw = st.variant_id || [p.sku, p.size, p.color].filter(Boolean).join("-");
       break;
